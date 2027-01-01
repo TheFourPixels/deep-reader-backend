@@ -42,6 +42,8 @@ build/
 
 *.class
 .DS_Store
+hs_err_pid*.log
+replay_pid*.log
 
 ### Python ###
 __pycache__/

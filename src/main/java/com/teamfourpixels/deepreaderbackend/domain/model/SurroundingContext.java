@@ -1,6 +1,5 @@
 package com.teamfourpixels.deepreaderbackend.domain.model;
 
-import java.util.ArrayList;
 import java.util.List;
 
 public record SurroundingContext(

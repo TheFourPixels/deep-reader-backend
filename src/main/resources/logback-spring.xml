@@ -13,4 +13,9 @@
     </root>
 
     <logger name="com.teamfourpixels.deepreaderbackend" level="${LOG_LEVEL:-INFO}"/>
+    <logger name="org.springframework.web.client" level="WARN"/>
+    <logger name="org.springframework.web.servlet.mvc.method.annotation" level="WARN"/>
+    <logger name="org.springframework.http.converter" level="WARN"/>
+    <logger name="org.springframework.jdbc.core.StatementCreatorUtils" level="WARN"/>
+    <logger name="org.postgresql" level="WARN"/>
 </configuration>

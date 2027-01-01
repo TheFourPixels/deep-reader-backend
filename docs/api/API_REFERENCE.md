@@ -1,11 +1,13 @@
-# 📡 API Reference — Deep Reader Backend
+# Справочник API Deep Reader Backend
 
 > **Формат данных:** `application/json; charset=UTF-8`  
 > **Имена полей:** `snake_case`  
 > **Локальный хост:** `http://localhost:8080` (для Android Emulator: `http://10.0.2.2:8080`)  
-> **Production хост:** `https://api.deepreader.app`
+> **Production хост:** адрес развёртывания Java Backend
 
 ---
+
+[Публичная спецификация OpenAPI](../specs/02_openapi.yaml) определяет типы и ошибки.
 
 ## 1. POST /api/v1/explain — Разбор фразы через AI
 
@@ -93,9 +95,9 @@
 {
   "status": "UP",
   "service": "deep-reader-backend",
-  "timestamp": "2026-11-13T12:00:00Z",
+  "timestamp": "2026-11-17T12:00:00Z",
   "cache": "CONNECTED",
-  "active_llm_provider": "OpenAiAdapter (gpt-4o-mini)"
+  "active_llm_provider": "PythonAiLlmAdapter"
 }
 ```
 
@@ -108,7 +110,7 @@
 {
   "error_code": "INVALID_INPUT",
   "message": "Ошибка валидации входных данных",
-  "timestamp": "2026-11-13T12:00:05Z",
+  "timestamp": "2026-11-17T12:00:05Z",
   "trace_id": "8a3d1f4b-7c9e-4a12-b345-0d9e8f7a6b5c",
   "details": [
     { "field": "selected_text", "issue": "Необходимо указать выделенный текст" }
@@ -120,14 +122,16 @@
 | HTTP-код | `error_code` | Описание |
 | :---: | :--- | :--- |
 | **`400`** | `INVALID_INPUT` | Ошибка валидации полей (пустой текст, невалидный JSON, длина > лимита) |
-| **`400`** | `TEXT_TOO_LONG` | Выделенный фрагмент вместе с текущим предложением превышает 1000 токенов |
-| **`422`** | `EMPTY_AI_RESPONSE` | Нейросеть вернула пустой ответ или сбой генерации (безопасно повторить) |
-| **`502`** | `LLM_PROVIDER_ERROR` | Сбой OpenAI API (5xx, квоты) или сработал предохранитель Circuit Breaker |
+| **`400`** | `TEXT_TOO_LONG` | Обязательное ядро не помещается в бюджет сформированных сообщений |
+| **`422`** | `EMPTY_AI_RESPONSE` | Генерация пуста, невалидна, незавершена или помечена потенциальным спойлером |
+| **`502`** | `LLM_PROVIDER_ERROR` | Сбой LLM / Python AI сервиса (5xx, сбой сети) или сработал предохранитель Circuit Breaker |
 | **`502`** | `TRANSLATION_FAILED` | Сбой сервиса DeepL или сработал предохранитель Circuit Breaker |
-| **`504`** | `EXTERNAL_PROVIDER_TIMEOUT` | Превышен таймаут ответа провайдера (>12с для LLM, >3с для DeepL) |
+| **`504`** | `EXTERNAL_PROVIDER_TIMEOUT` | Истёк общий дедлайн провайдера: до 12s для Python explain или до 3s для DeepL translate, включая подключение и полное чтение тела ответа |
 | **`500`** | `INTERNAL_ERROR` | Внутренняя непредвиденная ошибка сервера |
 
 ---
+
+Java выполняет по одной попытке к Python и DeepL. Автоматический Retry не применяется. Connect cap до 2s входит в соответствующий общий дедлайн; отдельные connect/read бюджеты не суммируются. При timeout Java по возможности отменяет HTTP-вызов. Отмена не подтверждает остановку уже запущенного Python inference.
 
 ## 5. Справочники Enum для UI
 

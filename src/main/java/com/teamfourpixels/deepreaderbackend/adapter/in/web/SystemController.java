@@ -25,13 +25,12 @@ public class SystemController {
 
     public SystemController(
             @Autowired(required = false) JdbcTemplate jdbcTemplate,
-            @Value("${app.ai.llm.provider:openai}") String llmProvider,
-            @Value("${app.ai.openai.model:gpt-4o-mini}") String openAiModel) {
+            @Value("${app.ai.llm.provider:mock}") String llmProvider) {
         this.jdbcTemplate = jdbcTemplate;
         this.activeLlmProvider = "mock".equalsIgnoreCase(llmProvider)
                 ? "MockLlmAdapter"
-                : ("openai".equalsIgnoreCase(llmProvider)
-                        ? "OpenAiAdapter (" + openAiModel + ")"
+                : ("python".equalsIgnoreCase(llmProvider)
+                        ? "PythonAiLlmAdapter"
                         : "Unknown (" + llmProvider + ")");
     }
 
@@ -45,10 +44,8 @@ public class SystemController {
                 jdbcTemplate.execute("SELECT 1 FROM ai_cache_entries LIMIT 1");
                 cacheStatus = "CONNECTED";
             } catch (Exception e) {
-                log.atError()
-                   .setCause(e)
-                   .log("Проверка доступности L2 кэша PostgreSQL завершилась с ошибкой: {}", e.getMessage());
-                cacheStatus = "DISCONNECTED: " + e.getMessage();
+                log.warn("L2 cache health check failed");
+                cacheStatus = "DISCONNECTED";
                 isUp = false;
             }
         } else {

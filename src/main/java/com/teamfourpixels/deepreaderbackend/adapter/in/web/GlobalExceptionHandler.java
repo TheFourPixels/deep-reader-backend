@@ -59,7 +59,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(HandlerMethodValidationException.class)
     public ResponseEntity<ErrorResponse> handleHandlerMethodValidationException(HandlerMethodValidationException ex) {
-        log.atWarn().log("Ошибка валидации параметров запроса: {}", ex.getMessage());
+        log.warn("Ошибка валидации параметров запроса");
 
         ErrorResponse body = new ErrorResponse(
                 ErrorCode.INVALID_INPUT,
@@ -73,7 +73,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public ResponseEntity<ErrorResponse> handleNotReadable(HttpMessageNotReadableException ex) {
-        log.atWarn().log("Некорректный формат JSON тела запроса: {}", ex.getMessage());
+        log.warn("Некорректный формат JSON тела запроса");
 
         ErrorResponse body = new ErrorResponse(
                 ErrorCode.INVALID_INPUT,
@@ -87,11 +87,11 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(TextTooLongException.class)
     public ResponseEntity<ErrorResponse> handleTextTooLong(TextTooLongException ex) {
-        log.atWarn().log("Превышен лимит токенов контекста: {}", ex.getMessage());
+        log.warn("Превышен лимит токенов контекста");
 
         ErrorResponse body = new ErrorResponse(
                 ErrorCode.TEXT_TOO_LONG,
-                ex.getMessage(),
+                "Выделенный текст вместе с текущим предложением превышает допустимый лимит.",
                 Instant.now().toString(),
                 getTraceId(),
                 null
@@ -101,11 +101,11 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(EmptyAiResponseException.class)
     public ResponseEntity<ErrorResponse> handleEmptyAiResponse(EmptyAiResponseException ex) {
-        log.atWarn().log("Пустой ответ от AI провайдера: {}", ex.getMessage());
+        log.warn("Пустой ответ от AI провайдера");
 
         ErrorResponse body = new ErrorResponse(
                 ErrorCode.EMPTY_AI_RESPONSE,
-                ex.getMessage(),
+                "Не удалось получить корректное объяснение без спойлеров.",
                 Instant.now().toString(),
                 getTraceId(),
                 null
@@ -115,13 +115,11 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(ProviderTimeoutException.class)
     public ResponseEntity<ErrorResponse> handleProviderTimeout(ProviderTimeoutException ex) {
-        log.atError()
-           .setCause(ex)
-           .log("Превышен таймаут вызова внешнего провайдера '{}': {}", ex.getProvider(), ex.getMessage());
+        log.error("Request failed: {}", ex.getClass().getSimpleName());
 
         ErrorResponse body = new ErrorResponse(
                 ErrorCode.EXTERNAL_PROVIDER_TIMEOUT,
-                ex.getMessage(),
+                "Таймаут ожидания ответа внешнего сервиса.",
                 Instant.now().toString(),
                 getTraceId(),
                 null
@@ -131,13 +129,11 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(ResourceAccessException.class)
     public ResponseEntity<ErrorResponse> handleResourceAccessException(ResourceAccessException ex) {
-        log.atError()
-           .setCause(ex)
-           .log("Сетевой таймаут / ошибка доступа к ресурсу: {}", ex.getMessage());
+        log.error("Request failed: {}", ex.getClass().getSimpleName());
 
         ErrorResponse body = new ErrorResponse(
                 ErrorCode.EXTERNAL_PROVIDER_TIMEOUT,
-                "Превышен таймаут ожидания ответа внешнего сервиса: " + ex.getMessage(),
+                "Таймаут ожидания ответа внешнего сервиса",
                 Instant.now().toString(),
                 getTraceId(),
                 null
@@ -147,7 +143,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(CallNotPermittedException.class)
     public ResponseEntity<ErrorResponse> handleCallNotPermitted(CallNotPermittedException ex) {
-        log.atError().setCause(ex).log("Circuit breaker open: {}", ex.getCausingCircuitBreakerName());
+        log.atError().log("Circuit breaker open: {}", ex.getCausingCircuitBreakerName());
         boolean isDeepL = "deepl".equalsIgnoreCase(ex.getCausingCircuitBreakerName());
         ErrorCode code = isDeepL ? ErrorCode.TRANSLATION_FAILED : ErrorCode.LLM_PROVIDER_ERROR;
         String message = isDeepL
@@ -166,9 +162,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(ExternalProviderException.class)
     public ResponseEntity<ErrorResponse> handleExternalProviderException(ExternalProviderException ex) {
-        log.atError()
-           .setCause(ex)
-           .log("Сбой на стороне внешнего провайдера '{}': {}", ex.getProvider(), ex.getMessage());
+        log.error("Request failed: {}", ex.getClass().getSimpleName());
 
         ErrorCode code = "deepl".equalsIgnoreCase(ex.getProvider())
                 ? ErrorCode.TRANSLATION_FAILED
@@ -176,7 +170,7 @@ public class GlobalExceptionHandler {
 
         ErrorResponse body = new ErrorResponse(
                 code,
-                ex.getMessage(),
+                "Внешний сервис временно недоступен.",
                 Instant.now().toString(),
                 getTraceId(),
                 null
@@ -186,11 +180,11 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(NoResourceFoundException.class)
     public ResponseEntity<ErrorResponse> handleNoResourceFound(NoResourceFoundException ex) {
-        log.atWarn().log("Маршрут не найден: {}", ex.getResourcePath());
+        log.warn("Маршрут не найден");
 
         ErrorResponse body = new ErrorResponse(
                 ErrorCode.INVALID_INPUT,
-                "Ресурс " + ex.getResourcePath() + " не найден",
+                "Ресурс не найден",
                 Instant.now().toString(),
                 getTraceId(),
                 null
@@ -198,11 +192,37 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(body);
     }
 
+    @ExceptionHandler(java.util.NoSuchElementException.class)
+    public ResponseEntity<ErrorResponse> handleNoSuchElement(java.util.NoSuchElementException ex) {
+        log.warn("Элемент не найден");
+
+        ErrorResponse body = new ErrorResponse(
+                ErrorCode.INVALID_INPUT,
+                "Ресурс не найден.",
+                Instant.now().toString(),
+                getTraceId(),
+                null
+        );
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(body);
+    }
+
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<ErrorResponse> handleIllegalArgument(IllegalArgumentException ex) {
+        log.warn("Некорректный аргумент запроса");
+
+        ErrorResponse body = new ErrorResponse(
+                ErrorCode.INVALID_INPUT,
+                "Некорректный аргумент запроса.",
+                Instant.now().toString(),
+                getTraceId(),
+                null
+        );
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(body);
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ErrorResponse> handleAllOtherExceptions(Exception ex) {
-        log.atError()
-           .setCause(ex)
-           .log("Непредвиденное внутреннее исключение: {}", ex.getMessage());
+        log.error("Request failed: {}", ex.getClass().getSimpleName());
 
         ErrorResponse body = new ErrorResponse(
                 ErrorCode.INTERNAL_ERROR,

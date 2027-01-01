@@ -2,16 +2,20 @@ package com.teamfourpixels.deepreaderbackend.adapter.out.cache;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.Expiry;
+import com.github.benmanes.caffeine.cache.Ticker;
+import com.teamfourpixels.deepreaderbackend.adapter.out.cache.PostgresCacheAdapter.Entry;
 import com.teamfourpixels.deepreaderbackend.domain.model.CacheType;
 import com.teamfourpixels.deepreaderbackend.infrastructure.metrics.DeepReaderMetrics;
 import com.teamfourpixels.deepreaderbackend.port.out.CachePort;
-import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Component;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.util.Optional;
 
@@ -23,65 +27,98 @@ public class CaffeineCacheAdapter implements CachePort {
 
     private final PostgresCacheAdapter l2;
     private final DeepReaderMetrics metrics;
-    private final int maxSize;
-    private final int ttlHours;
-    private Cache<String, String> l1;
+    private final Clock clock;
+    private final Duration localTtl;
+    private final Cache<String, Entry> l1;
 
+    @Autowired
     public CaffeineCacheAdapter(PostgresCacheAdapter l2,
                                 DeepReaderMetrics metrics,
                                 @Value("${app.cache.l1-max-size:10000}") int maxSize,
                                 @Value("${app.cache.l1-ttl-hours:1}") int ttlHours) {
+        this(l2, metrics, maxSize, Duration.ofHours(ttlHours), Clock.systemUTC(), Ticker.systemTicker());
+    }
+
+    CaffeineCacheAdapter(PostgresCacheAdapter l2, DeepReaderMetrics metrics, int maxSize,
+                         Duration localTtl, Clock clock, Ticker ticker) {
+        if (localTtl.isNegative()) throw new IllegalArgumentException("L1 cache lifetime must not be negative");
         this.l2 = l2;
         this.metrics = metrics;
-        this.maxSize = maxSize;
-        this.ttlHours = ttlHours;
-    }
-
-    @PostConstruct
-    void init() {
+        this.clock = clock;
+        this.localTtl = localTtl;
         this.l1 = Caffeine.newBuilder()
                 .maximumSize(maxSize)
-                .expireAfterWrite(Duration.ofHours(ttlHours))
+                .ticker(ticker)
+                .expireAfter(new Expiry<String, Entry>() {
+                    @Override
+                    public long expireAfterCreate(String key, Entry value, long currentTime) {
+                        return remainingNanos(value);
+                    }
+
+                    @Override
+                    public long expireAfterUpdate(String key, Entry value, long currentTime, long currentDuration) {
+                        return remainingNanos(value);
+                    }
+
+                    @Override
+                    public long expireAfterRead(String key, Entry value, long currentTime, long currentDuration) {
+                        return currentDuration;
+                    }
+                })
                 .build();
-        log.atInfo().log("L1 Caffeine cache инициализирован: maxSize={}, ttlHours={}", maxSize, ttlHours);
+        log.atInfo().log("L1 Caffeine cache инициализирован: maxSize={}, ttl={}", maxSize, localTtl);
     }
 
     @Override
-    public Optional<String> get(String key) {
-        return get(key, "explain");
-    }
-
-    @Override
-    public Optional<String> get(String key, String action) {
-        String l1Hit = l1.getIfPresent(key);
-        if (l1Hit != null) {
+    public Optional<CachedValue> lookup(String key, String action) {
+        Entry l1Hit = l1.getIfPresent(key);
+        if (l1Hit != null && isCurrent(l1Hit)) {
             metrics.recordCacheRequest(action, "L1", "hit");
-            log.atDebug().log("L1 Cache HIT: action={}, key={}", action, key);
-            return Optional.of(l1Hit);
+            log.atDebug().log("L1 Cache HIT: action={}", action);
+            return Optional.of(l1Hit.toCachedValue());
         }
+        if (l1Hit != null) l1.asMap().remove(key, l1Hit);
         metrics.recordCacheRequest(action, "L1", "miss");
 
-        Optional<String> l2Hit = l2.get(key);
-        if (l2Hit.isPresent()) {
-            metrics.recordCacheRequest(action, "L2", "hit");
-            log.atDebug().log("L2 Cache HIT (promo to L1): action={}, key={}", action, key);
-            l1.put(key, l2Hit.get());
-            return l2Hit;
-        } else {
-            metrics.recordCacheRequest(action, "L2", "miss");
-            return Optional.empty();
+        Entry stored = l2.getEntry(key).orElse(null);
+        if (stored != null && isCurrent(stored)) {
+            l1.put(key, stored);
+            if (isCurrent(stored)) {
+                metrics.recordCacheRequest(action, "L2", "hit");
+                log.atDebug().log("L2 Cache HIT (promo to L1): action={}", action);
+                return Optional.of(stored.toCachedValue());
+            }
         }
+        metrics.recordCacheRequest(action, "L2", "miss");
+        return Optional.empty();
     }
 
     @Override
     public void put(String key, String value, CacheType type, Duration ttl) {
-        l1.put(key, value);
-        l2.put(key, value, type, ttl);
+        Entry entry = l2.putEntry(key, value, type, ttl);
+        l1.put(key, entry);
     }
 
     @Override
     public void evict(String key) {
-        l1.invalidate(key);
         l2.evict(key);
+        l1.invalidate(key);
+    }
+
+    @Override
+    public void evictIfValueMatches(String key, String value) {
+        l2.evictIfValueMatches(key, value);
+        Entry entry = l1.getIfPresent(key);
+        if (entry != null && entry.value().equals(value)) l1.asMap().remove(key, entry);
+    }
+
+    private boolean isCurrent(Entry entry) {
+        return entry.expiresAt().isAfter(clock.instant());
+    }
+
+    private long remainingNanos(Entry entry) {
+        Duration remaining = Duration.between(clock.instant(), entry.expiresAt());
+        if (remaining.isNegative()) return 0;
+        return (remaining.compareTo(localTtl) < 0 ? remaining : localTtl).toNanos();
     }
 }

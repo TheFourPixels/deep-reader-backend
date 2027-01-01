@@ -4,6 +4,7 @@ import com.teamfourpixels.deepreaderbackend.adapter.in.web.ExplainController;
 import com.teamfourpixels.deepreaderbackend.adapter.in.web.GlobalExceptionHandler;
 import com.teamfourpixels.deepreaderbackend.adapter.in.web.SystemController;
 import com.teamfourpixels.deepreaderbackend.adapter.in.web.TranslateController;
+import com.teamfourpixels.deepreaderbackend.config.JsonConfig;
 import com.teamfourpixels.deepreaderbackend.domain.exception.EmptyAiResponseException;
 import com.teamfourpixels.deepreaderbackend.domain.exception.ExternalProviderException;
 import com.teamfourpixels.deepreaderbackend.domain.exception.ProviderTimeoutException;
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -44,6 +46,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         SystemController.class,
         GlobalExceptionHandler.class
 })
+@Import(JsonConfig.class)
 class WebControllersTest {
 
     @Autowired
@@ -104,6 +107,8 @@ class WebControllersTest {
                 .andExpect(jsonPath("$.phenomenon_type", is("metaphor")))
                 .andExpect(jsonPath("$.stylistic_coloring", is("literary")))
                 .andExpect(jsonPath("$.cached", is(false)))
+                .andExpect(jsonPath("$.explanation", not(emptyOrNullString())))
+                .andExpect(jsonPath("$.spoiler_alert", is(false)))
                 .andExpect(jsonPath("$.processing_time_ms", is(150)));
     }
 
@@ -150,7 +155,7 @@ class WebControllersTest {
                         .content(json))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error_code", is("TEXT_TOO_LONG")))
-                .andExpect(jsonPath("$.message", is("Выделенный текст превышает допустимый лимит")));
+                .andExpect(jsonPath("$.message", is("Выделенный текст вместе с текущим предложением превышает допустимый лимит.")));
     }
 
     @Test
@@ -175,13 +180,13 @@ class WebControllersTest {
                         .content(json))
                 .andExpect(status().isUnprocessableEntity())
                 .andExpect(jsonPath("$.error_code", is("EMPTY_AI_RESPONSE")))
-                .andExpect(jsonPath("$.message", is("Провайдер AI вернул пустой ответ")));
+                .andExpect(jsonPath("$.message", is("Не удалось получить корректное объяснение без спойлеров.")));
     }
 
     @Test
     void testExplainProviderTimeout504() throws Exception {
         when(explainUseCase.explain(any()))
-                .thenThrow(new ProviderTimeoutException("openai", "Таймаут ожидания ответа OpenAI API (12s)"));
+                .thenThrow(new ProviderTimeoutException("python", "provider-timeout-private-detail"));
 
         String json = """
                 {
@@ -206,7 +211,7 @@ class WebControllersTest {
     @Test
     void testExplainExternalProviderError502() throws Exception {
         when(explainUseCase.explain(any()))
-                .thenThrow(new ExternalProviderException("openai", "Внутренняя ошибка OpenAI API (HTTP 500)"));
+                .thenThrow(new ExternalProviderException("python", "provider-private-canary"));
 
         String json = """
                 {
@@ -225,7 +230,7 @@ class WebControllersTest {
                         .content(json))
                 .andExpect(status().isBadGateway())
                 .andExpect(jsonPath("$.error_code", is("LLM_PROVIDER_ERROR")))
-                .andExpect(jsonPath("$.message", containsString("Внутренняя ошибка OpenAI API")));
+                .andExpect(jsonPath("$.message", containsString("Внешний сервис временно недоступен")));
     }
 
     @Test
@@ -314,4 +319,111 @@ class WebControllersTest {
                 .andExpect(jsonPath("$.status", is("DOWN")))
                 .andExpect(jsonPath("$.cache", containsString("DISCONNECTED")));
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "book_id,1,128", "selected_text,1,500", "current_sentence,1,2000", "target_language,2,10",
+            "paragraph,0,4000", "chapter_context,0,2000", "sentences_before,0,1000", "sentences_after,0,1000"
+    })
+    void validatesEveryStringBoundary(String field, int minimum, int maximum) throws Exception {
+        for (int length : new int[]{minimum, maximum, maximum + 1, minimum > 0 ? minimum - 1 : 0}) {
+            org.mockito.Mockito.clearInvocations(explainUseCase);
+            var body = validBody();
+            var context = (tools.jackson.databind.node.ObjectNode) body.path("surrounding_context");
+            if (field.startsWith("sentences_")) context.putArray(field).add("x".repeat(length));
+            else if (field.equals("paragraph") || field.equals("chapter_context")) context.put(field, "x".repeat(length));
+            else body.put(field, "x".repeat(length));
+            when(explainUseCase.explain(any())).thenReturn(successDomain());
+            boolean valid = length >= minimum && length <= maximum;
+            mockMvc.perform(post("/api/v1/explain").contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(body)))
+                    .andExpect(status().is(valid ? 200 : 400));
+            if (valid) org.mockito.Mockito.verify(explainUseCase).explain(any());
+            else org.mockito.Mockito.verifyNoInteractions(explainUseCase);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"book_id", "selected_text", "current_sentence", "surrounding_context"})
+    void missingRequiredFieldNeverReachesUseCase(String field) throws Exception {
+        var body = validBody();
+        body.remove(field);
+        mockMvc.perform(post("/api/v1/explain").contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(body)))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error_code", is("INVALID_INPUT")))
+                .andExpect(jsonPath("$.message", not(emptyOrNullString())))
+                .andExpect(jsonPath("$.timestamp", not(emptyOrNullString())))
+                .andExpect(jsonPath("$.trace_id", not(emptyOrNullString())));
+        org.mockito.Mockito.verifyNoInteractions(explainUseCase);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"sentences_before", "sentences_after"})
+    void rejectsThirdContextSentence(String field) throws Exception {
+        var body = validBody();
+        var context = (tools.jackson.databind.node.ObjectNode) body.path("surrounding_context");
+        context.putArray(field).add("one").add("two").add("three");
+        mockMvc.perform(post("/api/v1/explain").contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(body))).andExpect(status().isBadRequest());
+        org.mockito.Mockito.verifyNoInteractions(explainUseCase);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"book_id", "selected_text", "current_sentence", "surrounding_context", "target_language",
+            "sentences_before", "sentences_after", "paragraph", "chapter_context"})
+    void rejectsIncorrectFieldTypes(String field) throws Exception {
+        var body = validBody();
+        var context = (tools.jackson.databind.node.ObjectNode) body.path("surrounding_context");
+        if (java.util.Set.of("sentences_before", "sentences_after", "paragraph", "chapter_context").contains(field)) context.put(field, 7);
+        else body.put(field, 7);
+        mockMvc.perform(post("/api/v1/explain").contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(body))).andExpect(status().isBadRequest());
+        org.mockito.Mockito.verifyNoInteractions(explainUseCase);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"sentences_before,0", "sentences_before,2", "sentences_after,0", "sentences_after,2"})
+    void acceptsContextArrayBoundaries(String field, int count) throws Exception {
+        var body = validBody();
+        var array = ((tools.jackson.databind.node.ObjectNode) body.path("surrounding_context")).putArray(field);
+        for (int i = 0; i < count; i++) array.add("sentence");
+        when(explainUseCase.explain(any())).thenReturn(successDomain());
+        mockMvc.perform(post("/api/v1/explain").contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(body))).andExpect(status().isOk());
+        org.mockito.Mockito.verify(explainUseCase).explain(any());
+    }
+
+    @Test
+    void mapsAllInputFieldsAndDefaultsLanguage() throws Exception {
+        var body = validBody();
+        when(explainUseCase.explain(any())).thenReturn(successDomain());
+        mockMvc.perform(post("/api/v1/explain").contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(body))).andExpect(status().isOk());
+        var captor = org.mockito.ArgumentCaptor.forClass(com.teamfourpixels.deepreaderbackend.domain.model.ExplainRequestDomain.class);
+        org.mockito.Mockito.verify(explainUseCase).explain(captor.capture());
+        var request = captor.getValue();
+        org.assertj.core.api.Assertions.assertThat(request.bookId()).isEqualTo("book");
+        org.assertj.core.api.Assertions.assertThat(request.selectedText()).isEqualTo("selection");
+        org.assertj.core.api.Assertions.assertThat(request.currentSentence()).isEqualTo("sentence");
+        org.assertj.core.api.Assertions.assertThat(request.targetLanguage()).isEqualTo("ru");
+        org.assertj.core.api.Assertions.assertThat(request.surroundingContext().sentencesBefore()).containsExactly("before");
+        org.assertj.core.api.Assertions.assertThat(request.surroundingContext().sentencesAfter()).containsExactly("after");
+        org.assertj.core.api.Assertions.assertThat(request.surroundingContext().paragraph()).isEqualTo("paragraph");
+        org.assertj.core.api.Assertions.assertThat(request.surroundingContext().chapterContext()).isEqualTo("chapter");
+    }
+
+    private tools.jackson.databind.node.ObjectNode validBody() {
+        var body = objectMapper.createObjectNode().put("book_id", "book").put("selected_text", "selection")
+                .put("current_sentence", "sentence");
+        var context = body.putObject("surrounding_context");
+        context.putArray("sentences_before").add("before");
+        context.putArray("sentences_after").add("after");
+        context.put("paragraph", "paragraph").put("chapter_context", "chapter");
+        return body;
+    }
+
+    private ExplainResponseDomain successDomain() {
+        return new ExplainResponseDomain("selection", "meaning", PhenomenonType.IDIOM, "explanation",
+                StylisticColoring.INFORMAL, false, false, 1L);
+    }
+
 }

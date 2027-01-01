@@ -18,16 +18,11 @@ app:
       provider: mock
     translator:
       provider: mock
-    max-context-tokens: 1000
-    prompt-version: "v1.0"
-    openai:
-      base-url: https://api.openai.com/v1
-      api-key: mock-key
-      model: gpt-4o-mini
-      timeout-seconds: 12
+    python:
+      connect-timeout: 2s
+      deadline: 12s
     deepl:
-      api-key: mock-key:fx
-      timeout-seconds: 3
+      deadline: 3s
   cache:
     explain-ttl-days: 30
     translate-ttl-days: 90

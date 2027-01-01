@@ -1,70 +1,40 @@
-# 🚀 Руководство по развертыванию, эксплуатации и SRE-ранбук
+# Развёртывание и эксплуатация
 
-Данный документ содержит практические инструкции для DevOps, SRE и бэкенд-инженеров по локальному запуску, тестированию, контейнеризации, развёртыванию в Kubernetes и реагированию на инциденты (SRE Runbook).
+## Локальный запуск
 
----
+Скопируйте [пример конфигурации](../../.env.example) в .env. Выполните `docker compose up --build -d`. Приложение и PostgreSQL запускаются в Compose. Для запуска Java вне Docker используйте JDK 25 и `./mvnw spring-boot:run` или `.\mvnw.cmd spring-boot:run` с доступной PostgreSQL. Проверьте `GET /api/v1/health`.
 
-## 1. Локальный запуск и окружение разработки
+По умолчанию используются mock-адаптеры. Python-режим требует адреса и версии развёрнутой модели. Java вызывает внутренний маршрут из [черновика](../specs/04_python_ai_contract.yaml). Текущий Python его ещё не предоставляет. DeepL выбирается независимо.
 
-### 1.1. Быстрый запуск через Docker Compose (Backend + PostgreSQL)
+| Переменная | Назначение | По умолчанию | Обязательность |
+|---|---|---|---|
+| PORT | Порт HTTP | 8080 | Нет |
+| SPRING_DATASOURCE_URL | JDBC URL | — | Все режимы Java |
+| SPRING_DATASOURCE_USERNAME | Пользователь PostgreSQL | — | Все режимы Java |
+| SPRING_DATASOURCE_PASSWORD | Пароль пользователя PostgreSQL | — | Все режимы Java |
+| DB_POOL_MAX / DB_POOL_MIN | Пул JDBC | 10 / 2 | Нет |
+| AI_LLM_PROVIDER | mock или python | mock | Нет |
+| AI_TRANSLATOR_PROVIDER | mock или deepl | mock | Нет |
+| APP_AI_PYTHON_BASE_URL | HTTP(S) origin без пути | — | python |
+| AI_PYTHON_MODEL_VERSION | Версия развёртывания модели и chat template | — | python |
+| AI_PYTHON_DEADLINE | Общий дедлайн Python, включая connect, отправку, заголовки и полное тело | 12s (max 12s) | Нет, python |
+| AI_PYTHON_CONNECT_TIMEOUT | Максимум на подключение внутри общего дедлайна | 2s (max 2s) | Нет, python |
+| AI_MAX_CONTEXT_TOKENS | Верхняя граница оценки полного входа | 4096 | Нет |
+| AI_MODEL_CONTEXT_WINDOW | Настроенное окно модели | 8192 | Нет |
+| AI_MAX_OUTPUT_TOKENS | Максимальная генерация и резерв окна | 500 | Нет |
+| AI_TEMPERATURE | Параметр выборки модели | 0.2 | Нет |
+| AI_PROMPT_VERSION | Версия каталога ресурсов | v2 | Нет |
+| DEEPL_API_KEY | Ключ перевода | — | deepl |
+| DEEPL_DEADLINE | Общий дедлайн DeepL, включая connect, отправку, заголовки и полное тело | 3s (max 3s) | Нет, deepl |
+| EXPLAIN_CACHE_TTL_DAYS / TRANSLATE_CACHE_TTL_DAYS | TTL L2 | 30 / 90 | Нет |
+| CACHE_L1_MAX_SIZE / CACHE_L1_TTL_HOURS | Размер и TTL L1 | 10000 / 1 | Нет |
+| LOG_LEVEL | Уровень логов приложения | INFO | Нет |
+| DB_NAME / DB_USERNAME / DB_PASSWORD | Инициализация PostgreSQL в Compose | — | Compose |
+| DB_PORT / DB_INTERNAL_PORT | Публикуемый и внутренний порт БД в Compose | см. .env.example | Compose |
 
-Для быстрого старта всех сервисов «из коробки» подготовлен `docker-compose.yml`:
-```bash
-# 1. Сборка и запуск в фоновом режиме:
-docker compose up --build -d
+Нормативные дедлайны и Circuit Breaker сведены в [ARCH-06](../specs/01_architecture.md#отказоустойчивость). Python и DeepL выполняются одной попыткой без автоматического Retry. Java отменяет исходящий HTTP по возможности при истечении дедлайна; это не гарантирует остановку уже начавшегося Python inference. Redirect запрещён, дедлайн охватывает чтение полного тела ответа. Метрики провайдерного транспорта/envelope отделены от бизнес-результата explain; explain success/error фиксируется отдельно. DeepL success регистрируется только после полной валидации перевода. Метрики токенов записываются только при наличии usage. Настроенная версия Python остаётся тегом и при ошибке; фактическое имя модели отмечается только при полученном ответе, а произвольное HTTP model не становится тегом.
 
-# 2. Проверка статуса контейнеров:
-docker compose ps
-
-# 3. Просмотр логов в реальном времени:
-docker compose logs -f deep-reader-app
-```
-
-После старта сервис доступен по адресу: **`http://localhost:8080/api/v1/health`**.
-
-#### 💡 Режим заглушек (Offline Mock Mode):
-Если у вас нет действующих API-ключей для OpenAI и DeepL, сервис можно запустить полностью автономно, передав переменные окружения:
-```bash
-AI_LLM_PROVIDER=mock AI_TRANSLATOR_PROVIDER=mock docker compose up -d
-```
-В этом режиме активируются `MockLlmAdapter` и `MockTranslationAdapter`: они возвращают предсказуемые тестовые ответы без выхода в интернет и без расхода баланса.
-
----
-
-### 1.2. Запуск через Maven и локальный профиль
-
-1. **Создайте файл `.env`** в корне репозитория (на основе `.env.example`):
-   ```properties
-   PORT=8080
-   SPRING_DATASOURCE_URL=jdbc:postgresql://localhost:5432/deep_reader
-   SPRING_DATASOURCE_USERNAME=postgres
-   SPRING_DATASOURCE_PASSWORD=postgres
-   OPENAI_API_KEY=sk-...
-   DEEPL_API_KEY=...:fx
-   ```
-2. **Запустите приложение:**
-   ```bash
-   ./mvnw spring-boot:run
-   ```
-3. **Проверьте готовность сервиса:**
-   ```bash
-   curl -s http://localhost:8080/api/v1/health | jq .
-   ```
-
----
-
-### 1.3. Запуск тестов (Test Suite)
-
-Проект покрыт всесторонними модульными, срезовыми (`@WebMvcTest`) и интеграционными тестами с использованием **Testcontainers**:
-```bash
-# Чистая сборка и запуск всех тестов:
-./mvnw clean test
-```
-
-> [!NOTE]
-> Интеграционный тест [`PostgresCacheAdapterIT`](../../src/test/java/com/teamfourpixels/deepreaderbackend/PostgresCacheAdapterIT.java) автоматически проверяет доступность локального демона Docker через `DockerClientFactory.instance().isDockerAvailable()`. Если Docker запущен, тест поднимает реальный контейнер PostgreSQL 16, накатывает Liquibase-миграции и проверяет UNLOGGED-кэш. Если Docker не запущен (например, на легковесных CI-агентах), тест корректно пропускается, не ломая сборку проекта.
-
----
+Для чистых проверок используйте `./mvnw clean test` и `./mvnw clean verify`. Суффикс IT не входит в обычный запуск Surefire. Запустите `./mvnw -Dtest=PostgresCacheAdapterIT test` с Docker. Пропуск при отсутствии демона не подтверждает PostgreSQL. Разбор охватывают HTTP stub и MVC-тесты.
 
 ## 2. Развертывание в Kubernetes (Kustomize)
 
@@ -124,19 +94,18 @@ kubectl port-forward -n deep-reader service/grafana 3000:3000
 
 ### 3.1. Структурированные JSON-логи (Logback Custom Layout)
 Все логи приложения выводятся в `STDOUT` в формате однострочного JSON (`CustomJsonLayout`).
-Каждая запись содержит сквозной `trace_id` из MDC, проставляемый в [`TraceContextFilter`](../../src/main/java/com/teamfourpixels/deepreaderbackend/config/TraceContextFilter.java):
+Запись в контексте HTTP-запроса содержит сквозной `trace_id` из MDC, проставляемый в [`TraceContextFilter`](../../src/main/java/com/teamfourpixels/deepreaderbackend/config/TraceContextFilter.java):
 
 ```json
 {
   "timestamp": "2026-11-13T12:00:15.123Z",
-  "level": "INFO",
+  "level": "WARN",
   "service": "deep-reader-backend",
   "trace_id": "c1f7b7e2-4c28-4e89-8d7d-2be68e64b633",
-  "span_id": "8f3b2a1c0e4d",
+  "span_id": "8f3b2a1c0e4d0000",
   "thread": "http-nio-8080-exec-1",
-  "message": "POST /api/v1/explain: book_id='1984', selected='clocks were striking thirteen'",
+  "message": "Python generation failed: request_id=550e8400-e29b-41d4-a716-446655440000, status=503",
   "context": {
-    "request_path": "/api/v1/explain",
     "http_method": "POST"
   }
 }
@@ -151,12 +120,13 @@ kubectl port-forward -n deep-reader service/grafana 3000:3000
 
 | Имя метрики | Тип | Теги | Назначение |
 | :--- | :--- | :--- | :--- |
-| `ai.llm.duration.seconds` | Timer / Histogram | `provider`, `model`, `status` | Задержка вызовов OpenAI API (p50, p95, p99). |
+| `ai.llm.duration.seconds` | Timer / Histogram | `provider`, `model`, `status` | Задержка вызовов Python AI (p50, p95, p99). |
+| `ai.provider.latency.seconds` | Timer / Histogram | `provider`, `status` | Задержка внешних вызовов Python и DeepL. |
 | `ai.translation.duration.seconds` | Timer / Histogram | `provider`, `status` | Задержка внешнего вызова DeepL API. |
 | `ai.tokens.consumed.total` | Counter | `model`, `token_type` (`prompt`, `completion`) | Суммарное потребление токенов для учёта расходов. |
 | `ai.cache.requests.total` | Counter | `action`, `level` (`L1`, `L2`), `result` (`hit`, `miss`) | Эффективность двухуровневого кэша. |
 | `ai.errors.total` | Counter | `error_code`, `provider` | Счётчик ошибок по классам и источникам. |
-| `ai.requests.total` | Counter | `endpoint`, `status` | Общий входящий трафик к API-прокси. |
+| `ai.requests.total` | Counter | `endpoint` | Вызовы сценариев explain и translate после проверки HTTP-запроса. |
 | `http.server.requests` | Timer / SLA | `uri`, `status`, `method` | RED-метрики HTTP-слоя (Rate, Errors, Duration). |
 
 ---
@@ -179,22 +149,22 @@ kubectl port-forward -n deep-reader service/grafana 3000:3000
 
 ### 4.1. `AiLlmHighLatency` (Warning)
 - **Условие:** `histogram_quantile(0.95, sum(rate(ai_llm_duration_seconds_bucket[2m])) by (le)) > 8` в течение 2 минут.
-- **Симптом:** p95 времени ответа OpenAI API превышает 8 секунд. Пользователи видят долгий индикатор загрузки.
+- **Симптом:** p95 времени ответа внешнего AI-сервиса превышает 8 секунд. Пользователи видят долгий индикатор загрузки.
 - **Действия инженера:**
   1. Откройте дашборд Grafana и проверьте график `ai.llm.duration.seconds` в разрезе статусов.
-  2. Проверьте статус OpenAI на странице `status.openai.com`.
+  2. Проверьте доступность Python AI сервиса по `APP_AI_PYTHON_BASE_URL`.
   3. Проверьте процент кэш-хитов `ai.cache.requests.total`. Если процент хитов упал, убедитесь в доступности L2-кэша (`/api/v1/health`).
-  4. При масштабном замедлении OpenAI переключите бэкенд на резервный шлюз или локальный vLLM, изменив `OPENAI_BASE_URL` через ConfigMap без рестарта кода.
+  4. Сверьте настроенный таймаут чтения с фактическим временем inference.
 
 ---
 
 ### 4.2. `AiHighEmptyResponseRate` (Critical)
 - **Условие:** Доля ошибок `EMPTY_AI_RESPONSE` превышает 2% от общего числа запросов `/api/v1/explain` за 5 минут.
-- **Симптом:** Пользователи получают HTTP 422 Unprocessable Content. Модель возвращает пустой блок `explanation`.
+- **Симптом:** Пользователи получают HTTP 422 Unprocessable Content. Java получила непригодный результат генерации.
 - **Действия инженера:**
-  1. В VictoriaLogs найдите примеры запросов с `error_code: "EMPTY_AI_RESPONSE"`.
-  2. Проверьте, не активировались ли политики контентной фильтрации (Safety Filters) OpenAI на специфических фрагментах книг.
-  3. Проверьте версию системного промпта (`PromptTemplates.SYSTEM_PROMPT`). Убедитесь, что модель не переведена в несовместимый режим форматирования.
+  1. Сопоставьте рост метрики `ai.errors.total` с публичными ошибками по `trace_id`.
+  2. Проверьте логи напарника на стороне Python-сервиса на наличие ошибок валидации входного текста.
+  3. Убедитесь, что модель в Python-сервисе возвращает полный [структурированный результат](../specs/04_python_ai_contract.yaml) и `finish_reason: stop`.
 
 ---
 
@@ -202,10 +172,10 @@ kubectl port-forward -n deep-reader service/grafana 3000:3000
 - **Условие:** Доля сбоев внешних провайдеров (`ai_provider_latency_seconds_count{status="error"}`) превышает 5% за 1 минуту.
 - **Симптом:** Рост числа ответов 502 Bad Gateway (`LLM_PROVIDER_ERROR` или `TRANSLATION_FAILED`). Срабатывание Circuit Breaker.
 - **Действия инженера:**
-  1. Проверьте состояние Circuit Breaker в логах (`"Circuit breaker open: openai"` или `"deepl"`).
-  2. Убедитесь, что баланс API-ключей OpenAI / DeepL не исчерпан.
-  3. Проверьте валидность API-токенов в Secret Kubernetes (`kubectl get secret deep-reader-secrets -n deep-reader -o yaml`).
-  4. При необходимости включите режим `mock` или увеличьте `waitDurationInOpenState` в ConfigMap.
+  1. Проверьте состояние Circuit Breaker в логах (`"Circuit breaker open: python-ai-service"` или `"deepl"`).
+  2. Проверьте доступность настроенного сервиса Python и состояние DeepL API.
+  3. Проверьте переменные окружения и наличие ключей в Secret Kubernetes (`kubectl describe secret deep-reader-secret -n deep-reader`).
+  4. Сверьте частоту отказов с состоянием Circuit Breaker.
 
 ---
 

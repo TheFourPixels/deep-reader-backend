@@ -13,6 +13,7 @@ import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.PostgreSQLContainer;
 
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -107,5 +108,29 @@ class PostgresCacheAdapterIT {
         postgresCacheAdapter.evict(hashKey);
 
         assertTrue(postgresCacheAdapter.get(hashKey).isEmpty());
+    }
+
+    @Test
+    void storesUpdatedAbsoluteExpirationAndDoesNotEvictAReplacementValue() {
+        String key = "d".repeat(64);
+        assertEquals("u", jdbcTemplate.queryForObject(
+                "SELECT relpersistence::text FROM pg_class WHERE oid = 'ai_cache_entries'::regclass", String.class));
+        postgresCacheAdapter.put(key, "old", CacheType.EXPLAIN, Duration.ofMinutes(2));
+        OffsetDateTime original = expiresAt(key);
+        postgresCacheAdapter.put(key, "new", CacheType.EXPLAIN, Duration.ofMinutes(3));
+        OffsetDateTime updated = expiresAt(key);
+        assertTrue(updated.isAfter(original));
+        assertTrue(jdbcTemplate.queryForObject("SELECT expires_at > NOW() FROM ai_cache_entries WHERE hash_key = ?",
+                Boolean.class, key));
+        postgresCacheAdapter.evictIfValueMatches(key, "old");
+        assertEquals(Optional.of("new"), postgresCacheAdapter.get(key));
+        assertEquals(updated.toInstant(), expiresAt(key).toInstant());
+        postgresCacheAdapter.evictIfValueMatches(key, "new");
+        assertTrue(postgresCacheAdapter.get(key).isEmpty());
+    }
+
+    private OffsetDateTime expiresAt(String key) {
+        return jdbcTemplate.queryForObject("SELECT expires_at FROM ai_cache_entries WHERE hash_key = ?",
+                (rs, row) -> rs.getObject(1, OffsetDateTime.class), key);
     }
 }

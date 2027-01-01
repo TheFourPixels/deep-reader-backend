@@ -6,9 +6,9 @@ spring:
   lifecycle:
     timeout-per-shutdown-phase: 20s
   datasource:
-    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/deep_reader}
-    username: ${SPRING_DATASOURCE_USERNAME:postgres}
-    password: ${SPRING_DATASOURCE_PASSWORD:postgres}
+    url: ${SPRING_DATASOURCE_URL}
+    username: ${SPRING_DATASOURCE_USERNAME}
+    password: ${SPRING_DATASOURCE_PASSWORD}
     driver-class-name: org.postgresql.Driver
     hikari:
       maximum-pool-size: ${DB_POOL_MAX:10}
@@ -28,7 +28,6 @@ spring:
   liquibase:
     enabled: true
     change-log: classpath:db/changelog/db.changelog-master.yaml
-
 server:
   port: ${PORT:8080}
   shutdown: graceful
@@ -36,54 +35,27 @@ server:
 app:
   ai:
     llm:
-      provider: ${AI_LLM_PROVIDER:openai}
+      provider: ${AI_LLM_PROVIDER:mock}
     translator:
-      provider: ${AI_TRANSLATOR_PROVIDER:deepl}
-    max-context-tokens: ${AI_MAX_CONTEXT_TOKENS:1000}
-    prompt-version: "v1.0"
-    openai:
-      base-url: ${OPENAI_BASE_URL:https://api.openai.com/v1}
-      api-key: ${OPENAI_API_KEY:mock-key}
-      model: ${OPENAI_MODEL:gpt-4o-mini}
-      timeout-seconds: ${OPENAI_TIMEOUT_SECONDS:12}
+      provider: ${AI_TRANSLATOR_PROVIDER:mock}
+    max-context-tokens: ${AI_MAX_CONTEXT_TOKENS:4096}
+    prompt-version: ${AI_PROMPT_VERSION:v2}
+    model-context-window: ${AI_MODEL_CONTEXT_WINDOW:8192}
+    max-output-tokens: ${AI_MAX_OUTPUT_TOKENS:500}
+    temperature: ${AI_TEMPERATURE:0.2}
+    python:
+      base-url: ${APP_AI_PYTHON_BASE_URL:}
+      model-version: ${AI_PYTHON_MODEL_VERSION:}
+      connect-timeout: ${AI_PYTHON_CONNECT_TIMEOUT:2s}
+      deadline: ${AI_PYTHON_DEADLINE:12s}
     deepl:
-      api-key: ${DEEPL_API_KEY:mock-key:fx}
-      timeout-seconds: ${DEEPL_TIMEOUT_SECONDS:3}
+      api-key: ${DEEPL_API_KEY:}
+      deadline: ${DEEPL_DEADLINE:3s}
   cache:
     explain-ttl-days: ${EXPLAIN_CACHE_TTL_DAYS:30}
     translate-ttl-days: ${TRANSLATE_CACHE_TTL_DAYS:90}
     l1-max-size: ${CACHE_L1_MAX_SIZE:10000}
     l1-ttl-hours: ${CACHE_L1_TTL_HOURS:1}
-
-resilience4j:
-  circuitbreaker:
-    instances:
-      openai:
-        sliding-window-size: 10
-        minimum-number-of-calls: 5
-        failure-rate-threshold: 50
-        wait-duration-in-open-state: 15s
-        permitted-number-of-calls-in-half-open-state: 3
-      deepl:
-        sliding-window-size: 10
-        minimum-number-of-calls: 5
-        failure-rate-threshold: 50
-        wait-duration-in-open-state: 10s
-        permitted-number-of-calls-in-half-open-state: 3
-  retry:
-    instances:
-      openai:
-        max-attempts: 2
-        wait-duration: 500ms
-        enable-exponential-backoff: true
-        exponential-backoff-multiplier: 1.5
-        exponential-max-wait-duration: 2s
-      deepl:
-        max-attempts: 3
-        wait-duration: 300ms
-        enable-exponential-backoff: true
-        exponential-backoff-multiplier: 1.5
-        exponential-max-wait-duration: 2s
 
 management:
   endpoints:

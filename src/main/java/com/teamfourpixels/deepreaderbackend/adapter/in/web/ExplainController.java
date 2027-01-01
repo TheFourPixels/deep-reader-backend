@@ -5,18 +5,16 @@ import com.teamfourpixels.deepreaderbackend.adapter.in.web.dto.ExplainResponse;
 import com.teamfourpixels.deepreaderbackend.domain.model.*;
 import com.teamfourpixels.deepreaderbackend.port.in.ExplainUseCase;
 import jakarta.validation.Valid;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Locale;
 
 @RestController
 @RequestMapping("/api/v1")
 public class ExplainController {
 
-    private static final Logger log = LoggerFactory.getLogger(ExplainController.class);
 
     private final ExplainUseCase explainUseCase;
 
@@ -26,7 +24,6 @@ public class ExplainController {
 
     @PostMapping("/explain")
     public ResponseEntity<ExplainResponse> explain(@Valid @RequestBody ExplainRequest req) {
-        log.atInfo().log("POST /api/v1/explain: book_id='{}', selected='{}'", req.book_id(), req.selected_text());
 
         ExplainRequestDomain domain = toDomain(req);
         ExplainResponseDomain result = explainUseCase.explain(domain);
@@ -54,9 +51,9 @@ public class ExplainController {
         return new ExplainResponse(
                 d.selectedText(),
                 d.contextualMeaning(),
-                d.phenomenonType().name().toLowerCase(),
+                d.phenomenonType().name().toLowerCase(Locale.ROOT),
                 d.explanation(),
-                d.stylisticColoring().name().toLowerCase(),
+                d.stylisticColoring().name().toLowerCase(Locale.ROOT),
                 d.spoilerAlert(),
                 d.cached(),
                 d.processingTimeMs()

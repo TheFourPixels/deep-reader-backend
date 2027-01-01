@@ -8,7 +8,7 @@ import org.springframework.stereotype.Component;
 import java.time.Duration;
 
 @Component
-public class DeepReaderMetrics {
+public class DeepReaderMetrics implements com.teamfourpixels.deepreaderbackend.port.out.AiMetrics {
 
     private final MeterRegistry meterRegistry;
 
@@ -102,9 +102,6 @@ public class DeepReaderMetrics {
         }
     }
 
-    public void recordTokens(String provider, String model, int promptTokens, int completionTokens) {
-        recordTokens(model, promptTokens, completionTokens);
-    }
 
     public void recordError(String errorCode, String provider) {
         Counter.builder("ai.errors.total")

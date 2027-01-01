@@ -37,11 +37,11 @@ public record ExplainRequest(
 
             @JsonProperty("sentences_before")
             @Size(max = 2, message = "sentences_before: не более 2 предложений")
-            List<@Size(max = 1000) String> sentences_before,
+            List<@NotNull(message = "Предложение должно быть строкой") @Size(max = 1000, message = "Предложение не должно превышать 1000 символов") String> sentences_before,
 
             @JsonProperty("sentences_after")
             @Size(max = 2, message = "sentences_after: не более 2 предложений")
-            List<@Size(max = 1000) String> sentences_after,
+            List<@NotNull(message = "Предложение должно быть строкой") @Size(max = 1000, message = "Предложение не должно превышать 1000 символов") String> sentences_after,
 
             @JsonProperty("paragraph")
             @Size(max = 4000, message = "paragraph не должен превышать 4000 символов")

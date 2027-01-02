@@ -16,7 +16,7 @@ public class MockTranslationAdapter implements TranslationPort {
         String sourceLanguage = request.sourceLanguage();
         return TranslatedContent.untimed(new TranslationResponseDomain(
                 "[MOCK ПЕРЕВОД]: " + request.text(),
-                sourceLanguage != null && !sourceLanguage.isBlank() ? sourceLanguage : "en",
+                sourceLanguage != null && !sourceLanguage.isBlank() ? sourceLanguage : null,
                 request.targetLanguage(),
                 false
         ));

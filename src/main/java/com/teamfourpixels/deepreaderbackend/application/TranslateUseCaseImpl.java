@@ -65,8 +65,8 @@ public class TranslateUseCaseImpl implements TranslateUseCase {
     public TranslationResponseDomain translate(TranslationRequestDomain request) {
         metrics.incrementRequest("translate");
 
-        String cacheKey = keyGenerator.hash(objectMapper.writeValueAsString(Arrays.asList("translate-v2", "translate",
-                provider, CacheKeyGenerator.normalizeTranslationText(request.text()),
+        String cacheKey = keyGenerator.hash(objectMapper.writeValueAsString(Arrays.asList("translate-v3", "translate",
+                provider, request.text(),
                 request.sourceLanguage() == null ? null : request.sourceLanguage().toLowerCase(Locale.ROOT),
                 request.targetLanguage().toLowerCase(Locale.ROOT))));
 
@@ -92,18 +92,22 @@ public class TranslateUseCaseImpl implements TranslateUseCase {
             metrics.recordError("TRANSLATION_FAILED", provider);
             throw new ExternalProviderException(provider, "Сервис перевода вернул некорректный результат.");
         }
+        String sourceLanguage = response.sourceLanguage();
+        if (sourceLanguage == null && nonBlank(request.sourceLanguage())) sourceLanguage = request.sourceLanguage();
+        TranslationResponseDomain result = new TranslationResponseDomain(
+                response.translatedText(), sourceLanguage, request.targetLanguage(), false);
         String payload;
         try {
             payload = objectMapper.writeValueAsString(new TranslationCacheEntry(
-                    response.translatedText(), response.sourceLanguage()));
+                    result.translatedText(), result.sourceLanguage()));
         } catch (JacksonException ex) {
             checkDeadline(translated);
             log.warn("Could not serialize translate cache entry");
-            return response;
+            return result;
         }
         checkDeadline(translated);
         cache.put(cacheKey, payload, CacheType.TRANSLATE, translateCacheTtl);
-        return response;
+        return result;
     }
 
     private TranslationCacheEntry readCacheEntry(String value) {

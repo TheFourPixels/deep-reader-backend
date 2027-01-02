@@ -106,6 +106,18 @@ class TranslateUseCaseTest {
         verify(cachePort).put(anyString(), contains("Привет мир"), eq(CacheType.TRANSLATE), eq(Duration.ofDays(90)));
     }
 
+    @Test
+    void reconstructsRequestMetadataOnMissAndHit() {
+        storage();
+        TranslationRequestDomain request = new TranslationRequestDomain("Hello", "en", "ru");
+        when(translationPort.translate(request)).thenReturn(TranslatedContent.untimed(
+                new TranslationResponseDomain("Привет", null, "wrong", true)));
+
+        assertEquals(new TranslationResponseDomain("Привет", "en", "ru", false), translateUseCase.translate(request));
+        assertEquals(new TranslationResponseDomain("Привет", "en", "ru", true), translateUseCase.translate(request));
+        verify(translationPort).translate(request);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"{}", "{", "null", "plain text", "\"plain text\"", "[]", "",
             "{\"translated_text\":null}", "{\"translated_text\":\"\"}", "{\"translated_text\":\" \"}",
@@ -114,7 +126,7 @@ class TranslateUseCaseTest {
             "{\"translated_text\":\"a\",\"translated_text\":\"b\"}", "{\"translated_text\":\"ok\"}{}"})
     void repairsInvalidCacheAndTheNextRequestHits(String invalid) {
         Map<String, String> storage = storage();
-        String key = keyGenerator.hash("[\"translate-v2\",\"translate\",\"deepl\",\"Hello\",null,\"ru\"]");
+        String key = keyGenerator.hash("[\"translate-v3\",\"translate\",\"deepl\",\"Hello\",null,\"ru\"]");
         storage.put(key, invalid);
         TranslationRequestDomain req = new TranslationRequestDomain("Hello", null, "ru");
         when(translationPort.translate(req)).thenReturn(translation("Привет", "EN"));
@@ -160,7 +172,7 @@ class TranslateUseCaseTest {
     }
 
     @Test
-    void isolatesProviderLanguageTextAndDistinguishesAutoFromAnExplicitLanguage() {
+    void isolatesProviderLanguageAndExactText() {
         storage();
         TranslationPort mockTranslator = mock(TranslationPort.class);
         when(translationPort.translate(any())).thenReturn(translation("real", null));
@@ -170,7 +182,7 @@ class TranslateUseCaseTest {
         var request = new TranslationRequestDomain("Hello:world", null, "ru");
         assertEquals("mock", mockService.translate(request).translatedText());
         assertEquals("real", translateUseCase.translate(request).translatedText());
-        assertTrue(translateUseCase.translate(new TranslationRequestDomain("Ｈello:world", null, "RU")).cached());
+        assertFalse(translateUseCase.translate(new TranslationRequestDomain("Ｈello:world", null, "RU")).cached());
         assertTrue(mockService.translate(request).cached());
         assertFalse(translateUseCase.translate(new TranslationRequestDomain("Hello:world", "auto", "ru")).cached());
         assertFalse(translateUseCase.translate(new TranslationRequestDomain("Hello:world", "en", "ru")).cached());
@@ -179,9 +191,46 @@ class TranslateUseCaseTest {
         assertFalse(translateUseCase.translate(new TranslationRequestDomain("Hello", "world:auto", "ru")).cached());
 
         ArgumentCaptor<String> keys = ArgumentCaptor.forClass(String.class);
-        verify(cachePort, times(7)).put(keys.capture(), anyString(), eq(CacheType.TRANSLATE), eq(Duration.ofDays(90)));
-        assertEquals(7, keys.getAllValues().stream().distinct().count());
+        verify(cachePort, times(8)).put(keys.capture(), anyString(), eq(CacheType.TRANSLATE), eq(Duration.ofDays(90)));
+        assertEquals(8, keys.getAllValues().stream().distinct().count());
         verify(mockTranslator).translate(request);
+    }
+
+    @Test
+    void differentProviderTextsNeverShareTranslationCacheEntry() {
+        Map<String, String> saved = storage();
+        String[] texts = {"Hello world", "Hello  world", "Hello\nworld", "Hello\tworld",
+                "Ｈello world", "Hello\u200B world", "Hello\u00AD world", " Hello world "};
+        when(translationPort.translate(any())).thenAnswer(call -> {
+            TranslationRequestDomain input = call.getArgument(0);
+            return translation("translated:" + input.text(), null);
+        });
+
+        for (String text : texts) {
+            TranslationRequestDomain request = new TranslationRequestDomain(text, null, "ru");
+            TranslationResponseDomain miss = translateUseCase.translate(request);
+            TranslationResponseDomain hit = translateUseCase.translate(request);
+            assertEquals("translated:" + text, miss.translatedText());
+            assertFalse(miss.cached());
+            assertEquals(miss.translatedText(), hit.translatedText());
+            assertTrue(hit.cached());
+        }
+
+        assertEquals(texts.length, saved.size());
+        verify(translationPort, times(texts.length)).translate(any());
+    }
+
+    @Test
+    void ignoresOldNormalizedTranslationKey() {
+        Map<String, String> saved = storage();
+        String oldKey = keyGenerator.hash("[\"translate-v2\",\"translate\",\"deepl\",\"Hello world\",null,\"ru\"]");
+        saved.put(oldKey, "{\"translated_text\":\"stale\"}");
+        TranslationRequestDomain request = new TranslationRequestDomain("Hello world", null, "ru");
+        when(translationPort.translate(request)).thenReturn(translation("fresh", null));
+
+        assertEquals("fresh", translateUseCase.translate(request).translatedText());
+        assertEquals(2, saved.size());
+        verify(cachePort, never()).evictIfValueMatches(eq(oldKey), anyString());
     }
 
     private TranslateUseCaseImpl service(String provider, TranslationPort translator) {

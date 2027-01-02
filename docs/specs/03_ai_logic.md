@@ -1,8 +1,8 @@
 # Контекстное объяснение и правила кэширования
 
-Версия 2.1.0 · APPROVED · 2027-01-01
+Версия 2.1.2 · APPROVED · 2027-01-02
 
-[Архитектура](01_architecture.md) · [Android](02_openapi.yaml) · [Python](04_python_ai_contract.yaml). Упоминание ФТ-64–ФТ-87 обозначает тематическую связь; без первоисточника ФТ оно не подтверждает их полное покрытие.
+[Архитектура](01_architecture.md) · [Android](02_openapi.yaml) · [Python](04_python_ai_contract.yaml). Сопоставление с ФТ-39–ФТ-87 по предоставленной владельцем смысловой сводке приведено в [матрице DR-02](../DR02_TRACEABILITY.md); локальные проверки Java не подтверждают поведение Android и реальной модели.
 
 ## Сценарий explain
 
@@ -20,7 +20,7 @@
 | AI-06 | Explain-кэш содержит проверенные contextualMeaning, phenomenonType, explanation, stylisticColoring. Java восстанавливает selected_text из запроса, spoiler_alert=false, cached и длительность. Невалидная запись инвалидируется по текущему ключу и означает MISS. | ExplainUseCaseTest |
 | AI-07 | Android определяет видимость. Без координат Java не доказывает происхождение контекста. Бюджет/промпт снижают риск спойлеров и инъекций, но не доказывают семантическую безопасность. При недостатке контекста обозначается неоднозначность без выдуманных событий. | ContextTruncationServiceTest |
 | AI-08 | Python ≤12s, DeepL ≤3s, включая connect/полный body; connect ≤2s внутри дедлайна, без автоматических повторов. Timeout до принятия результата — 504 EXTERNAL_PROVIDER_TIMEOUT без записи. Кэш записывается после принятия результата и не входит в дедлайн провайдера, как уточняет ARCH-06. | PythonAiLlmAdapterTest, PythonExplainIntegrationTest, DeepLTranslationAdapterTest, ExplainUseCaseTest, TranslateUseCaseTest |
-| AI-09 | Translate использует provider-isolated ключ translate-v2 и строгую JSON-запись; повреждённая строка не становится успешным сырым переводом. | CacheKeyGeneratorTest, TranslateUseCaseTest |
+| AI-09 | Translate использует provider-isolated ключ translate-v3 с точным текстом, передаваемым провайдеру, и строгую JSON-запись; повреждённая строка не становится успешным сырым переводом. Публичный target_language всегда берётся из запроса; source_language берётся из проверенного результата провайдера, а при его отсутствии — из явно указанного языка запроса. Если язык неизвестен, поле опускается. Mock не определяет язык самостоятельно. | TranslateUseCaseTest, DeepReaderBackendApplicationTests |
 | AI-10 | L1 никогда не переживает expires_at L2, HIT не продлевает срок. | CaffeineCacheAdapterTest, PostgresCacheAdapterIT |
 | AI-11 | DeepL принимается после проверки translations[0].text; невалидный ответ — 502 TRANSLATION_FAILED без кэширования. | DeepLTranslationAdapterTest, TranslateUseCaseTest |
 | AI-12 | Один вызов имеет один исход успех/ошибка; при ошибке Python сохраняется настроенная версия модели. Текст и произвольный HTTP model не становятся тегами. | PythonAiLlmAdapterTest, PythonExplainIntegrationTest, DeepLTranslationAdapterTest |
@@ -56,13 +56,13 @@ before упорядочен от дальнего к ближайшему, after
 ```text
 explain = SHA-256(JSON(["explain-v2", llmProvider, modelVersion, promptVersion,
                        temperature, maxOutputTokens, bookId, systemContent, userContent]))
-translate = SHA-256(JSON(["translate-v2", "translate", translatorProvider,
-                         normalizedText, normalizedSourceOrNull, normalizedTarget]))
+translate = SHA-256(JSON(["translate-v3", "translate", translatorProvider,
+                         exactRequestText, normalizedSourceOrNull, normalizedTarget]))
 ```
 
-Explain хэширует точные сообщения после сокращения без нормализации текста. Translate: Unicode NFKC, удаление U+200B/U+00AD и управляющих символов кроме перевода строки, затем свёртка пробелов/strip по существующему алгоритму Java. Коды языков приводятся к lower-case Locale.ROOT; отсутствующий source — JSON null. Явный source "auto" отличается от отсутствия. Provider — mock/deepl для translate, mock/python для explain. Адреса, ключи и авторизация не входят в ключ. Старые ключи не читаются и естественно истекают без массовой очистки/миграции таблицы.
+Explain хэширует точные сообщения после сокращения без нормализации текста. Translate хэширует точный `request.text`, передаваемый провайдеру: пробелы, переносы, управляющие и Unicode-символы не преобразуются для ключа. Коды языков приводятся к lower-case Locale.ROOT; отсутствующий source — JSON null. Явный source "auto" отличается от отсутствия. Provider — mock/deepl для translate, mock/python для explain. Адреса, ключи и авторизация не входят в ключ. Ключи translate-v2 не читаются и естественно истекают без массовой очистки/миграции таблицы.
 
-Translate-v2 хранит один строгий JSON-объект: translated_text — обязательная непустая/непробельная строка; source_language — необязательная nullable строка, ненулевое значение непустое/непробельное, без принудительного изменения регистра. Отсутствующий/null source допускает использование явного языка запроса; без определённого языка публичное поле опускается. Неизвестные поля допускаются; malformed/trailing JSON, дубли ключей, неверные типы и coercion отклоняются. Explain сохраняет прежнюю структуру значения, но тоже читает её без trailing/duplicate/coercion.
+Translate-v3 хранит один строгий JSON-объект: translated_text — обязательная непустая/непробельная строка; source_language — необязательная nullable строка, ненулевое значение непустое/непробельное, без принудительного изменения регистра. Отсутствующий/null source допускает использование явного языка запроса; без определённого языка публичное поле опускается и при MISS, и при HIT. Target_language всегда восстанавливается из запроса. Неизвестные поля допускаются; malformed/trailing JSON, дубли ключей, неверные типы и coercion отклоняются. Explain сохраняет прежнюю структуру значения, но тоже читает её без trailing/duplicate/coercion.
 
 Повреждённая запись инвалидируется только по текущему ключу, выполняется MISS и новый валидный результат возвращается с cached=false. Ошибка повторной генерации возвращается обычным путём без повреждённого значения. Ошибки сериализации/десериализации/инфраструктуры кэша различаются; PostgreSQL-сбой не маскируется повторной записью сырого текста. Невалидный результат не кэшируется.
 
@@ -72,4 +72,4 @@ TTL default конфигурируем: L1 до часа, L2 explain 30 дней
 
 DeepL до успешной метрики проверяет корректный JSON-объект, массив translations, непустой список, объект первого элемента и непустой/непробельный строковый text. null, {}, translations:null/[], [null], [{}], text:null/""/"   " недопустимы и дают безопасную 502 TRANSLATION_FAILED. Необязательный определённый исходный язык не приводится к иному регистру, а ненулевое значение должно быть непустой/непробельной строкой. Use case дополнительно проверяет результат до записи.
 
-Версия 2.1.0 восстанавливает правила DR-01 и вводит translate-v2, общий дедлайн, отсутствие Retry и абсолютный предел TTL L1. Публичные маршруты, DTO, enum и ошибки требуют отдельного согласования. [CHANGELOG](../CHANGELOG.md).
+Версия 2.1.2 вводит ключ translate-v3 по точному тексту запроса. Версия 2.1.1 уточняет восстановление метаданных перевода при MISS и HIT. Версия 2.1.0 восстанавливает правила DR-01 и вводит translate-v2, общий дедлайн, отсутствие Retry и абсолютный предел TTL L1. Публичные маршруты, DTO, enum и ошибки требуют отдельного согласования. [CHANGELOG](../CHANGELOG.md).

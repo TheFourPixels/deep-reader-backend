@@ -278,6 +278,29 @@ class WebControllersTest {
     }
 
     @Test
+    void translateTextLimitRejectsOversizeBeforeUseCase() throws Exception {
+        for (int length : new int[]{5000, 5001}) {
+            org.mockito.Mockito.clearInvocations(translateUseCase);
+            String body = objectMapper.writeValueAsString(objectMapper.createObjectNode()
+                    .put("text", "x".repeat(length)).put("target_language", "ru"));
+            if (length == 5000) {
+                when(translateUseCase.translate(any())).thenReturn(
+                        new TranslationResponseDomain("ok", null, "ru", false));
+                mockMvc.perform(post("/api/v1/translate").contentType(MediaType.APPLICATION_JSON)
+                                .content(body))
+                        .andExpect(status().isOk());
+                org.mockito.Mockito.verify(translateUseCase).translate(any());
+            } else {
+                mockMvc.perform(post("/api/v1/translate").contentType(MediaType.APPLICATION_JSON)
+                                .content(body))
+                        .andExpect(status().isBadRequest())
+                        .andExpect(jsonPath("$.error_code", is("INVALID_INPUT")));
+                org.mockito.Mockito.verifyNoInteractions(translateUseCase);
+            }
+        }
+    }
+
+    @Test
     void testTranslateCircuitBreakerOpen502() throws Exception {
         CircuitBreaker cb = CircuitBreaker.ofDefaults("deepl");
         cb.transitionToOpenState();

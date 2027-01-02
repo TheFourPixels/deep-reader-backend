@@ -107,6 +107,28 @@ class DeepReaderBackendApplicationTests {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.cached", is(true)));
     }
+
+    @Test
+    void mockTranslationWithoutSourceOmitsUnknownLanguageOnMissAndHit() throws Exception {
+        String requestJson = """
+                {"text":"unknown-source-example","target_language":"ru"}
+                """;
+
+        mockMvc.perform(post("/api/v1/translate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestJson))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.source_language").doesNotExist())
+                .andExpect(jsonPath("$.cached", is(false)));
+
+        mockMvc.perform(post("/api/v1/translate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestJson))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.source_language").doesNotExist())
+                .andExpect(jsonPath("$.cached", is(true)));
+    }
+
     @Test
     void mockModeServesAllRoutesOverHttpWithoutExternalAdapters(CapturedOutput output) throws Exception {
         assertThat(context.getBeansOfType(MockLlmAdapter.class)).hasSize(1);

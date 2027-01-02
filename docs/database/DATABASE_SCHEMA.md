@@ -4,15 +4,11 @@
 
 ---
 
-## 1. Zero-Knowledge архитектура и приватность
+## 1. Данные в кэше
 
-Сервис Deep Reader Backend изначально спроектирован в парадигме **Zero-Knowledge** и **Data Minimization (GDPR Art. 5)**:
-- **Никакого хранения книг:** Бэкенд **никогда** не сохраняет в реляционной базе данных книги, главы, абзацы или историю чтения пользователей.
-- **Авторское право (Copyright Compliance):** Отсутствие персистентного хранения текстов произведений исключает юридические риски нарушения авторских и смежных прав при работе с художественной литературой.
-- **Хранение только результатов вычислений:** В базе данных сохраняются исключительно анонимизированные криптографические хэши (SHA-256) запросов и сериализованные JSON-результаты разборов и переводов со строгим сроком жизни (TTL).
-- **Изоляция контекстов:** Хэш-ключ каждого запроса включает идентификатор издания (`book_id`). Это гарантирует, что контекст одного произведения никогда не смешается с другим.
+Java не хранит EPUB, позицию чтения и полный контекст как самостоятельные сущности. Таблица содержит хэш запроса, срок жизни и результат. Поля объяснения и перевода могут содержать цитаты. Новые записи explain содержат contextualMeaning, phenomenonType, explanation и stylisticColoring. Исходный selected_text восстанавливается из текущего запроса, cached и processing_time_ms вычисляются заново. Translate хранит только проверенный результат в строгом JSON-формате `translated_text` и необязательного `source_language`.
 
----
+Старые записи могут содержать сериализованный selectedText. Новая версия ключа их не читает, они остаются до истечения TTL и фоновой очистки. [Формула ключа](../specs/03_ai_logic.md).
 
 ## 2. Схема базы данных (таблица `ai_cache_entries`)
 
@@ -37,14 +33,14 @@ erDiagram
 | :--- | :--- | :---: | :--- |
 | `hash_key` | `VARCHAR(64)` | **НЕТ** | **PRIMARY KEY**. 64-символьная hex-строка SHA-256 хэша канонизированного запроса. |
 | `cache_type` | `VARCHAR(16)` | **НЕТ** | Тип кэшируемой операции (`EXPLAIN` или `TRANSLATE`). |
-| `response_data` | `TEXT` | **НЕТ** | Сериализованное тело ответа (`ExplainResponseDomain` или `TranslationCacheEntry`). |
+| `response_data` | `TEXT` | **НЕТ** | Поля проверенного объяснения или `TranslationCacheEntry`. |
 | `created_at` | `TIMESTAMPTZ` | **НЕТ** | Временная метка создания записи (по умолчанию `CURRENT_TIMESTAMP`). |
 | `expires_at` | `TIMESTAMPTZ` | **НЕТ** | Момент времени, после которого запись считается недействительной. |
 
 ### 2.3. Индексы таблицы
 
-1. **`PRIMARY KEY (hash_key)`**: B-tree индекс для моментального точечного поиска значения по O(1) задержке (<1 мс).
-2. **`idx_ai_cache_expires (expires_at)`**: Отдельный B-tree индекс для быстрого поиска и фонового удаления просроченных записей планировщиком без полного сканирования таблицы (`Seq Scan`).
+1. **`PRIMARY KEY (hash_key)`**: B-tree индекс для поиска по ключу.
+2. **`idx_ai_cache_expires_at (expires_at)`**: Отдельный B-tree индекс для быстрого поиска и фонового удаления просроченных записей планировщиком без полного сканирования таблицы (`Seq Scan`).
 
 ---
 
@@ -70,62 +66,36 @@ erDiagram
 flowchart TD
     Req["Входящий запрос"] --> Gen["Генерация SHA-256 ключа"]
     Gen --> L1Check{"Проверка L1 (Caffeine In-Memory)"}
-    L1Check -- "HIT (<1ms)" --> RetL1["Возврат клиенту (cached: true)"]
+    L1Check -- "HIT" --> RetL1["Возврат клиенту (cached: true)"]
     L1Check -- "MISS" --> L2Check{"Проверка L2 (PostgreSQL UNLOGGED)"}
-    L2Check -- "HIT (<15ms)" --> Promo["Промоушн записи в L1 Caffeine"]
+    L2Check -- "HIT" --> Promo["Промоушн записи в L1 Caffeine"]
     Promo --> RetL2["Возврат клиенту (cached: true)"]
-    L2Check -- "MISS" --> ExtCall["Вызов внешнего провайдера (OpenAI / DeepL)"]
-    ExtCall --> Save["Параллельное сохранение в L1 и L2 с TTL"]
+    L2Check -- "MISS" --> ExtCall["Вызов внешнего провайдера (Python AI Service / DeepL)"]
+    ExtCall --> Save["Сохранение в L1 и L2 с TTL"]
     Save --> RetNew["Возврат клиенту (cached: false)"]
 ```
 
 - **L1 In-Memory (Caffeine):**
   - Расположен непосредственно в хипе JVM приложения.
   - Лимит: `app.cache.l1-max-size: 10000` записей (политика вытеснения Window TinyLFU).
-  - Срок жизни: `app.cache.l1-ttl-hours: 1` час.
-  - Задержка: **< 1 мс**.
+  - Максимальный срок жизни: `app.cache.l1-ttl-hours: 1` час. При записи или продвижении из L2 эффективный TTL равен `min(configuredL1TTL, expires_at − now)`; HIT не продлевает абсолютный срок.
 - **L2 Персистентный кэш (PostgreSQL UNLOGGED):**
   - Общий кэш между всеми репликами сервиса в кластере Kubernetes.
   - Срок жизни (TTL):
     - `EXPLAIN`: **30 дней**.
     - `TRANSLATE`: **90 дней**.
-  - Задержка: **10–15 мс**.
 
 ---
 
-## 5. Формулы нормализации и генерации ключей кэша
+## 5. Ключи кэша
 
-Для исключения ложных промахов кэша из-за различий в пробелах, типографике или невидимых символах в EPUB применяется трёхэтапная **Каноническая нормализация (Canonical Normalization)**:
-1. **Unicode NFKC:** Приведение символов к стандартной совместимой форме (фигурные типографические кавычки `“` `”` заменяются на обычные `"`, длинные тире `—` на `-`, составные глифы соединяются).
-2. **Whitespace Collapsing:** Замена любых последовательностей пробелов, табуляций и переводов строк на один пробел: `text.replaceAll("\\s+", " ").strip()`.
-3. **Удаление невидимых символов:** Очистка от zero-width spaces (`\u200B`), soft hyphens (`\u00AD`) и управляющих символов ASCII (`[\x00-\x1F\x7F]`).
+Для explain используются [структурированные компоненты ключа](../specs/03_ai_logic.md). Фактические тексты сообщений хэшируются с сохранением пунктуации и границ полей.
 
-### Формула для Explain:
-```text
-key = SHA-256(
-    PROMPT_VERSION + ":" +
-    BOOK_ID + ":" +
-    NORMALIZED(selected_text) + ":" +
-    NORMALIZED(context_fingerprint) + ":" +
-    target_language.toLowerCase()
-)
-```
-- `PROMPT_VERSION`: текущая версия системного промпта (`"v1.0"`). Позволяет моментально инвалидировать весь кэш при смене инструкций LLM.
-- `context_fingerprint`: канонический JSON, собранный из предложений до/после, абзаца и контекста главы.
+Translate использует provider-isolated ключ `SHA-256(JSON(["translate-v2", "translate", translatorProvider, normalizedText, normalizedSourceOrNull, normalizedTarget]))`. JSON-компоненты сериализуются однозначно, поэтому разделители пользовательского текста не создают коллизии формата. Провайдер — `mock` или `deepl`; ключи и адреса не включаются. Текст нормализуется по правилам [AI-спецификации](../specs/03_ai_logic.md#кэширование), а отсутствующий язык источника кодируется JSON `null`, отдельно от явного `"auto"`. Старые ключи перестают читаться новой версией и естественно истекают по TTL без массовой очистки.
 
-### Формула для Translate:
-```text
-key = SHA-256(
-    "translate:v1:" +
-    NORMALIZED(text) + ":" +
-    (source_language != null ? source_language.toLowerCase() : "auto") + ":" +
-    target_language.toLowerCase()
-)
-```
+Значение translate-v2 — один JSON-объект. `translated_text` обязателен и должен быть непустой непробельной строкой; `source_language` необязателен и может быть null, а заданная строка также должна быть непустой. Повреждённая запись удаляется только по текущему ключу и обрабатывается как cache miss; сырая строка не возвращается как перевод. Ошибка инфраструктуры кэша не маскируется как ошибка JSON.
 
-Результирующий хэш представляет собой ровно 64 hex-символа в нижнем регистре (например: `4a5f...3b12`).
-
----
+`expires_at` — абсолютная граница хранения в L2. При начальной записи и продвижении L2 → L1 применяется `effectiveTTL = min(configuredL1TTL, expires_at − now)`. Остаток `<= 0` означает miss. Обращение к записи не обновляет `expires_at`; срок меняется только при замене результата.
 
 ## 6. Защита от протухания и фоновая очистка
 
@@ -134,7 +104,7 @@ key = SHA-256(
    ```sql
    SELECT response_data FROM ai_cache_entries WHERE hash_key = ? AND expires_at > NOW()
    ```
-   Даже если просроченная запись физически ещё присутствует в таблице, клиент её никогда не получит.
+   Просроченная строка не читается из L2. У уже загруженных в L1 значений действует собственный TTL.
 
 2. **Фоновый сборщик мусора (Scheduled Garbage Collection):**
    В классе `PostgresCacheAdapter` настроена периодическая фоновая задача:
@@ -144,7 +114,7 @@ key = SHA-256(
        jdbc.update("DELETE FROM ai_cache_entries WHERE expires_at < NOW()");
    }
    ```
-   Каждый час удаляются все устаревшие строки. Благодаря индексу `idx_ai_cache_expires` операция занимает считанные миллисекунды и не блокирует чтение/запись.
+   Каждый час удаляются все устаревшие строки. Поиск просроченных строк использует индекс `idx_ai_cache_expires_at`.
 
 ---
 
@@ -155,7 +125,7 @@ key = SHA-256(
 - Миграция создания кэша: [`src/main/resources/db/changelog/changes/V1__create_ai_cache.sql`](../../src/main/resources/db/changelog/changes/V1__create_ai_cache.sql)
 
 ```sql
-CREATE UNLOGGED TABLE IF NOT EXISTS ai_cache_entries (
+CREATE UNLOGGED TABLE ai_cache_entries (
     hash_key VARCHAR(64) PRIMARY KEY,
     cache_type VARCHAR(16) NOT NULL,
     response_data TEXT NOT NULL,
@@ -163,6 +133,6 @@ CREATE UNLOGGED TABLE IF NOT EXISTS ai_cache_entries (
     expires_at TIMESTAMP WITH TIME ZONE NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_ai_cache_expires ON ai_cache_entries (expires_at);
+CREATE INDEX idx_ai_cache_expires_at ON ai_cache_entries (expires_at);
 ```
 Миграции применяются автоматически при старте приложения (`spring.liquibase.enabled: true`).

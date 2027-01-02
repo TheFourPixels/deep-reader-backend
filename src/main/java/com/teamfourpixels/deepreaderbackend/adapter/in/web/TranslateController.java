@@ -6,8 +6,6 @@ import com.teamfourpixels.deepreaderbackend.domain.model.TranslationRequestDomai
 import com.teamfourpixels.deepreaderbackend.domain.model.TranslationResponseDomain;
 import com.teamfourpixels.deepreaderbackend.port.in.TranslateUseCase;
 import jakarta.validation.Valid;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -18,7 +16,6 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/v1")
 public class TranslateController {
 
-    private static final Logger log = LoggerFactory.getLogger(TranslateController.class);
 
     private final TranslateUseCase translateUseCase;
 
@@ -28,8 +25,6 @@ public class TranslateController {
 
     @PostMapping("/translate")
     public ResponseEntity<TranslateResponse> translate(@Valid @RequestBody TranslateRequest req) {
-        log.atInfo().log("POST /api/v1/translate: text_len={}, target={}",
-                req.text().length(), req.target_language());
 
         TranslationRequestDomain domainRequest = new TranslationRequestDomain(
                 req.text(),

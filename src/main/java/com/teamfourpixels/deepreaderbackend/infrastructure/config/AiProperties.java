@@ -1,134 +1,81 @@
 package com.teamfourpixels.deepreaderbackend.infrastructure.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
-import org.springframework.stereotype.Component;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 
+import java.net.URI;
 import java.time.Duration;
+import java.util.Set;
 
-@Component
-@ConfigurationProperties(prefix = "app.ai")
-public class AiProperties {
+@ConfigurationProperties("app.ai")
+public record AiProperties(
+        @DefaultValue Llm llm, @DefaultValue Translator translator,
+        @DefaultValue("4096") int maxContextTokens,
+        @DefaultValue("8192") int modelContextWindow,
+        @DefaultValue("500") int maxOutputTokens,
+        @DefaultValue("0.2") double temperature,
+        @DefaultValue("v2") String promptVersion,
+        @DefaultValue Python python, @DefaultValue Deepl deepl) {
 
-    private String llmProvider = "openai";
-    private String translatorProvider = "deepl";
-    private int maxContextTokens = 1000;
-    private String promptVersion = "v1.0";
-    private OpenAi openai = new OpenAi();
-    private Deepl deepl = new Deepl();
-
-    public String getLlmProvider() {
-        return llmProvider;
-    }
-
-    public void setLlmProvider(String llmProvider) {
-        this.llmProvider = llmProvider;
-    }
-
-    public String getTranslatorProvider() {
-        return translatorProvider;
-    }
-
-    public void setTranslatorProvider(String translatorProvider) {
-        this.translatorProvider = translatorProvider;
-    }
-
-    public int getMaxContextTokens() {
-        return maxContextTokens;
-    }
-
-    public void setMaxContextTokens(int maxContextTokens) {
-        this.maxContextTokens = maxContextTokens;
-    }
-
-    public String getPromptVersion() {
-        return promptVersion;
-    }
-
-    public void setPromptVersion(String promptVersion) {
-        this.promptVersion = promptVersion;
-    }
-
-    public OpenAi getOpenai() {
-        return openai;
-    }
-
-    public void setOpenai(OpenAi openai) {
-        this.openai = openai;
-    }
-
-    public Deepl getDeepl() {
-        return deepl;
-    }
-
-    public void setDeepl(Deepl deepl) {
-        this.deepl = deepl;
-    }
-
-    public static class OpenAi {
-        private String baseUrl = "https://api.openai.com/v1";
-        private String apiKey = "";
-        private String model = "gpt-4o-mini";
-        private int timeoutSeconds = 12;
-
-        public String getBaseUrl() {
-            return baseUrl;
+    public AiProperties {
+        if (!Set.of("mock", "python").contains(llm.provider())) {
+            throw new IllegalArgumentException("app.ai.llm.provider: expected mock or python");
         }
-
-        public void setBaseUrl(String baseUrl) {
-            this.baseUrl = baseUrl;
+        if (!Set.of("mock", "deepl").contains(translator.provider())) {
+            throw new IllegalArgumentException("app.ai.translator.provider: expected mock or deepl");
         }
-
-        public String getApiKey() {
-            return apiKey;
+        if (maxContextTokens <= 0 || maxContextTokens > 65536 || maxOutputTokens <= 0 || maxOutputTokens > 65536
+                || modelContextWindow <= maxOutputTokens || !Double.isFinite(temperature)
+                || temperature < 0 || temperature > 2 || !promptVersion.matches("v[1-9][0-9]*")) {
+            throw new IllegalArgumentException("app.ai: invalid prompt version or generation limits");
         }
-
-        public void setApiKey(String apiKey) {
-            this.apiKey = apiKey;
-        }
-
-        public String getModel() {
-            return model;
-        }
-
-        public void setModel(String model) {
-            this.model = model;
-        }
-
-        public int getTimeoutSeconds() {
-            return timeoutSeconds;
-        }
-
-        public void setTimeoutSeconds(int timeoutSeconds) {
-            this.timeoutSeconds = timeoutSeconds;
-        }
-
-        public Duration getTimeout() {
-            return Duration.ofSeconds(timeoutSeconds);
+        if ("python".equals(llm.provider())) {
+            python.validate();
         }
     }
 
-    public static class Deepl {
-        private String apiKey = "";
-        private int timeoutSeconds = 3;
+    public String modelVersion() {
+        return "python".equals(llm.provider()) ? python.modelVersion() : "mock-v1";
+    }
 
-        public String getApiKey() {
-            return apiKey;
+    public record Llm(@DefaultValue("mock") String provider) {}
+
+    public record Translator(@DefaultValue("mock") String provider) {}
+
+    public record Python(String baseUrl, String modelVersion,
+                         @DefaultValue("2s") Duration connectTimeout,
+                         @DefaultValue("12s") Duration deadline) {
+        private void validate() {
+            URI uri;
+            try {
+                uri = URI.create(baseUrl == null ? "" : baseUrl);
+            } catch (IllegalArgumentException ex) {
+                throw new IllegalArgumentException("app.ai.python.base-url: expected HTTP(S) origin");
+            }
+            if (!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))
+                    || uri.getHost() == null || uri.getPort() > 65535 || uri.getPort() == 0
+                    || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null
+                    || !(uri.getPath().isEmpty() || "/".equals(uri.getPath()))) {
+                throw new IllegalArgumentException("app.ai.python.base-url: expected HTTP(S) origin");
+            }
+            if (modelVersion == null || !modelVersion.matches("[A-Za-z0-9._-]{1,64}")) {
+                throw new IllegalArgumentException("app.ai.python.model-version: expected deployment identifier");
+            }
+            if (invalidTimeout(connectTimeout, Duration.ofSeconds(2)) || invalidTimeout(deadline, Duration.ofSeconds(12))) {
+                throw new IllegalArgumentException("app.ai.python: connect timeout must be 1ms..2s and deadline 1ms..12s");
+            }
         }
 
-        public void setApiKey(String apiKey) {
-            this.apiKey = apiKey;
+        private static boolean invalidTimeout(Duration timeout, Duration maximum) {
+            return timeout == null || timeout.compareTo(Duration.ofMillis(1)) < 0 || timeout.compareTo(maximum) > 0;
         }
+    }
 
-        public int getTimeoutSeconds() {
-            return timeoutSeconds;
-        }
-
-        public void setTimeoutSeconds(int timeoutSeconds) {
-            this.timeoutSeconds = timeoutSeconds;
-        }
-
-        public Duration getTimeout() {
-            return Duration.ofSeconds(timeoutSeconds);
+    public record Deepl(@DefaultValue("3s") Duration deadline) {
+        public Deepl {
+            if (deadline == null || deadline.compareTo(Duration.ofMillis(1)) < 0 || deadline.compareTo(Duration.ofSeconds(3)) > 0) {
+                throw new IllegalArgumentException("app.ai.deepl.deadline: expected 1ms..3s");
+            }
         }
     }
 }

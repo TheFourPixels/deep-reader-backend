@@ -1,107 +1,115 @@
 package com.teamfourpixels.deepreaderbackend.application;
 
 import com.teamfourpixels.deepreaderbackend.domain.exception.EmptyAiResponseException;
+import com.teamfourpixels.deepreaderbackend.domain.exception.ProviderTimeoutException;
+import com.teamfourpixels.deepreaderbackend.domain.exception.TextTooLongException;
 import com.teamfourpixels.deepreaderbackend.domain.model.CacheType;
 import com.teamfourpixels.deepreaderbackend.domain.model.ExplainRequestDomain;
 import com.teamfourpixels.deepreaderbackend.domain.model.ExplainResponseDomain;
 import com.teamfourpixels.deepreaderbackend.domain.service.CacheKeyGenerator;
-import com.teamfourpixels.deepreaderbackend.domain.service.ContextTruncationService;
-import com.teamfourpixels.deepreaderbackend.infrastructure.metrics.DeepReaderMetrics;
 import com.teamfourpixels.deepreaderbackend.port.in.ExplainUseCase;
+import com.teamfourpixels.deepreaderbackend.port.out.AiMetrics;
 import com.teamfourpixels.deepreaderbackend.port.out.CachePort;
 import com.teamfourpixels.deepreaderbackend.port.out.LlmPort;
+import com.teamfourpixels.deepreaderbackend.port.out.LlmPort.GeneratedContent;
+import com.teamfourpixels.deepreaderbackend.port.out.LlmPort.Generation;
+import com.teamfourpixels.deepreaderbackend.port.out.LlmPort.Message;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
 import java.time.Duration;
-import java.util.Optional;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
 
 @Service
 public class ExplainUseCaseImpl implements ExplainUseCase {
-
     private static final Logger log = LoggerFactory.getLogger(ExplainUseCaseImpl.class);
 
-    private final ContextTruncationService truncation;
-    private final CacheKeyGenerator keyGenerator;
+    private final ExplainMessageBudget budget;
+    private final ExplainPromptFactory prompts;
+    private final ExplainResultParser parser;
+    private final CacheKeyGenerator keys;
     private final CachePort cache;
     private final LlmPort llm;
-    private final ObjectMapper objectMapper;
-    private final DeepReaderMetrics metrics;
-    private final Duration explainCacheTtl;
+    private final ObjectMapper mapper;
+    private final AiMetrics metrics;
+    private final ExplainSettings settings;
+    private final Duration ttl;
 
-    public ExplainUseCaseImpl(ContextTruncationService truncation,
-                              CacheKeyGenerator keyGenerator,
-                              CachePort cache,
-                              LlmPort llm,
-                              ObjectMapper objectMapper,
-                              @Autowired(required = false) DeepReaderMetrics metrics,
-                              @Value("${app.cache.explain-ttl-days:30}") int explainTtlDays) {
-        this.truncation = truncation;
-        this.keyGenerator = keyGenerator;
+    public ExplainUseCaseImpl(ExplainMessageBudget budget, ExplainPromptFactory prompts, ExplainResultParser parser,
+                              CacheKeyGenerator keys, CachePort cache, LlmPort llm, ObjectMapper mapper,
+                              AiMetrics metrics, ExplainSettings settings,
+                              @Value("${app.cache.explain-ttl-days:30}") int ttlDays) {
+        this.budget = budget;
+        this.prompts = prompts;
+        this.parser = parser;
+        this.keys = keys;
         this.cache = cache;
         this.llm = llm;
-        this.objectMapper = objectMapper;
+        this.mapper = mapper;
         this.metrics = metrics;
-        this.explainCacheTtl = Duration.ofDays(explainTtlDays);
+        this.settings = settings;
+        this.ttl = Duration.ofDays(ttlDays);
     }
 
     @Override
     public ExplainResponseDomain explain(ExplainRequestDomain request) {
-        if (metrics != null) {
-            metrics.incrementRequest("explain");
+        long start = System.nanoTime();
+        metrics.incrementRequest("explain");
+        List<Message> messages;
+        try {
+            messages = budget.prepare(request);
+        } catch (TextTooLongException ex) {
+            metrics.recordError("TEXT_TOO_LONG", settings.provider());
+            throw ex;
         }
-        long start = System.currentTimeMillis();
-
-        ExplainRequestDomain truncated = truncation.truncate(request);
-
-        String cacheKey = keyGenerator.forExplain(truncated);
-
-        Optional<String> cached = cache.get(cacheKey, "explain");
+        String key = keys.hash(mapper.writeValueAsString(List.of("explain-v2", settings.provider(),
+                settings.modelVersion(), prompts.version(), settings.temperature(), settings.maxOutputTokens(),
+                request.bookId(), messages.getFirst().content(), messages.getLast().content())));
+        var cached = cache.lookup(key, "explain");
         if (cached.isPresent()) {
-            log.atInfo().log("Cache hit для explain: key={}", cacheKey);
-            ExplainResponseDomain deserialized = deserialize(cached.get());
-            long elapsed = System.currentTimeMillis() - start;
-            return withCachedAndTime(deserialized, true, elapsed);
+            var entry = cached.get();
+            try {
+                var result = parser.parseCached(entry.value());
+                if (entry.expiresAt().isAfter(Instant.now())) return response(request, result, true, start);
+            } catch (EmptyAiResponseException ex) {
+                log.warn("Invalid explain cache entry");
+                cache.evictIfValueMatches(key, entry.value());
+            }
         }
 
-        log.atInfo().log("Cache miss для explain: key={}, вызов LLM", cacheKey);
-        ExplainResponseDomain response = llm.explain(truncated);
-
-        if (response.explanation() == null || response.explanation().isBlank()
-                || response.contextualMeaning() == null || response.contextualMeaning().isBlank()) {
-            throw new EmptyAiResponseException("Провайдер AI вернул пустой ответ. Пожалуйста, повторите запрос.");
-        }
-
-        String serialized = serialize(response);
-        cache.put(cacheKey, serialized, CacheType.EXPLAIN, explainCacheTtl);
-
-        long elapsed = System.currentTimeMillis() - start;
-        return withCachedAndTime(response, false, elapsed);
-    }
-
-    private ExplainResponseDomain withCachedAndTime(ExplainResponseDomain r, boolean cached, long ms) {
-        return new ExplainResponseDomain(
-                r.selectedText(), r.contextualMeaning(), r.phenomenonType(),
-                r.explanation(), r.stylisticColoring(), r.spoilerAlert(), cached, ms);
-    }
-
-    private String serialize(ExplainResponseDomain response) {
+        GeneratedContent generated = llm.generate(new Generation(UUID.randomUUID(), messages,
+                settings.temperature(), settings.maxOutputTokens()));
+        checkDeadline(generated);
+        ExplainResultParser.Result result;
         try {
-            return objectMapper.writeValueAsString(response);
-        } catch (Exception e) {
-            throw new IllegalStateException("Не удалось сериализовать ExplainResponse в JSON", e);
+            result = parser.parse(generated.content());
+        } catch (EmptyAiResponseException ex) {
+            checkDeadline(generated);
+            metrics.recordError("EMPTY_AI_RESPONSE", settings.provider());
+            throw ex;
+        }
+        String payload = mapper.writeValueAsString(result);
+        checkDeadline(generated);
+        cache.put(key, payload, CacheType.EXPLAIN, ttl);
+        return response(request, result, false, start);
+    }
+
+    private void checkDeadline(GeneratedContent result) {
+        if (result.deadlineNanos().isPresent() && System.nanoTime() - result.deadlineNanos().getAsLong() >= 0) {
+            metrics.recordError("EXTERNAL_PROVIDER_TIMEOUT", settings.provider());
+            throw new ProviderTimeoutException(settings.provider(), "Таймаут ожидания ответа сервиса AI.");
         }
     }
 
-    private ExplainResponseDomain deserialize(String json) {
-        try {
-            return objectMapper.readValue(json, ExplainResponseDomain.class);
-        } catch (Exception e) {
-            throw new IllegalStateException("Не удалось десериализовать ExplainResponse из JSON", e);
-        }
+    private static ExplainResponseDomain response(ExplainRequestDomain request, ExplainResultParser.Result result,
+                                                  boolean cached, long start) {
+        return new ExplainResponseDomain(request.selectedText(), result.contextualMeaning(), result.phenomenonType(),
+                result.explanation(), result.stylisticColoring(), false, cached,
+                Duration.ofNanos(System.nanoTime() - start).toMillis());
     }
 }

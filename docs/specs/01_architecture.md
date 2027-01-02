@@ -1,201 +1,58 @@
-# Архитектура сервиса: Deep Reader Backend (MVP)
+# Архитектура Deep Reader Backend
 
-**Версия спецификации:** 1.1.0 (Утверждено и ЗАМОРОЖЕНО / FROZEN)  
-**Статус:** Утверждено  
-**Дата:** 2026-11-12  
-**Авторы:** Senior Backend Architect / SRE Engineer  
+Версия 2.1.0 · APPROVED · 2027-01-01
 
----
+## Назначение и ответственность
 
-## 1. Концепция сервиса и бизнес-миссия
+**ARCH-01.** Backend предоставляет Android REST API объяснения выделенного фрагмента EPUB и перевода. Android хранит EPUB и библиотеку, извлекает фрагмент и определяет доступный читателю контекст. Java отвечает за REST, сценарии, сокращение, промпты, бизнес-валидацию, кэш, перевод, ошибки и наблюдаемость. Python сохраняет сообщения, применяет chat template, проверяет реальный токенный бюджет и выполняет inference. Старый анализ Python и индекс книги не участвуют в explain.
 
-**Deep Reader Backend** — высокопроизводительный Cloud-Native proxy-бэкенд для мобильного приложения осознанного чтения художественной литературы (Android).
+## Слои и зависимости
 
-### Ключевые архитектурные принципы:
-1. **Zero-Knowledge / Data Privacy (Безопасность авторского контента):**  
-   Сервис **НЕ сохраняет тексты книг, глав и параграфов в постоянную реляционную БД**. Все книги читаются и хранятся исключительно на клиентском устройстве (Android). Бэкенд выступает в роли защищенного stateless-прокси между мобильным клиентом и внешними провайдерами искусственного интеллекта (LLM) и машинного перевода.
-2. **Изоляция секретов и провайдеров:**  
-   Мобильное приложение никогда не обращается к OpenAI, DeepL или другим поставщикам напрямую. Ключи API, системные промпты, параметры моделей и биллинг полностью изолированы внутри бэкенда.
-3. **Архитектура адаптеров (Hexagonal / Ports & Adapters):**  
-   Смена поставщика LLM (OpenAI -> Anthropic -> локальная vLLM/Ollama) или сервиса перевода (DeepL -> Google -> Mock) осуществляется переключением конфигурации в `.env` без переписывания бизнес-логики.
-4. **Умное временное кэширование (Hash-based Caching):**  
-   Для минимизации задержек (p95 latency) и сокращения расходов на внешние API используется детерминированное кэширование по SHA-256 хэшу запроса с TTL.
-5. **Строгая SRE-надежность и наблюдаемость:**  
-   Метрики RED, сквозная трассировка (MDC, `trace_id`), структурированное логирование в JSON, таймауты, Circuit Breaker, мониторинг расхода токенов и кэш-хитов.
+**ARCH-02.** Направления зависимостей исходного кода:
 
----
-
-## 2. Аудит и рефакторинг репозитория (SRE Template -> AI Proxy)
-
-### 2.1. Что ОСТАВЛЯЕМ и адаптируем (SRE & Infrastructure Assets)
-| Компонент | Расположение | Назначение в новой архитектуре |
+| Слой | Назначение и зависимости | Ограничения |
 |---|---|---|
-| **JSON Logging (Logback + MDC)** | `logback-spring.xml`, `CustomJsonLayout` | Сохраняем. Поля MDC: `trace_id`, `span_id`, `provider`, `cache_hit`, `tokens_prompt`, `tokens_completion`. |
-| **Сборщик логов (Vector)** | `k8s/09-vector.yaml` | Сохраняем. Парсит JSON-логи подов и отправляет в VictoriaLogs. |
-| **VictoriaLogs & VictoriaMetrics** | `k8s/08-victoria-logs.yaml`, `k8s/monitoring/*` | Сохраняем. Единая платформа сбора логов и Prometheus-метрик. |
-| **vmalert & Alertmanager** | `k8s/11-vmalert.yaml`, `k8s/13-alertmanager.yaml`, `k8s/14-alerting-rules.yaml` | Сохраняем. Заменяем устаревший алерт `DeepReaderHighAnnotationLatency` на алерты деградации LLM/переводчика (`AiLlmHighLatency`, `AiExternalProviderErrors`, `AiHighEmptyResponseRate`). |
-| **Grafana Dashboards** | `grafana-dashboard.json` | Адаптируем под метрики AI: латентность внешних API, Hit Rate кэша L1/L2, расход токенов. |
-| **Actuator & Micrometer** | `pom.xml`, `application.yaml` | Сохраняем. Экспорт `/actuator/prometheus` и liveness/readiness `/actuator/health`. |
-| **PostgreSQL 16 & HikariCP** | `docker-compose.yml`, `k8s/04-postgres-deployment.yaml` | Сохраняем. Используется как высокоскоростное L2-хранилище кэша (`UNLOGGED` таблица `ai_cache_entries`). |
-| **Docker & K8s Kustomize** | `Dockerfile`, `docker-compose.yml`, `k8s/*` | Сохраняем multi-stage сборку и декларативный деплой. |
+| domain | Чистые модели, исключения и бизнес-правила; Java SE | Без Spring, Jackson, HTTP, JDBC, Micrometer, application, адаптеров и конкретных провайдеров |
+| port.in | Контракты сценариев, использующие domain | Без application-реализаций и транспортных DTO |
+| port.out | Контракты генерации, перевода, кэша и технической наблюдаемости | Без адаптеров, HTTP DTO и конкретных клиентов |
+| application | Реализует port.in, координирует domain и port.out, владеет неизменяемыми настройками сценариев | Без конкретных адаптеров, infrastructure.config.AiProperties, infrastructure.metrics.DeepReaderMetrics и прямых HTTP/JDBC-вызовов |
+| adapter.in | Проверяет транспортный DTO, преобразует его, вызывает port.in, отображает результат и ошибки | DTO остаётся внутри адаптера; бизнес-сценарий не переносится в контроллер |
+| adapter.out | Реализует port.out для Python, DeepL, Caffeine и PostgreSQL | HTTP DTO и классификация транспорта остаются здесь; бизнес-разбор explain принадлежит application |
+| infrastructure / config | Связывает реализации, создаёт клиенты и метрики, преобразует свойства в настройки application | Конкретная инфраструктура зависит от внутренних контрактов, не задаёт их; секреты не входят в бизнес-модель |
 
-### 2.2. Что УДАЛЯЕМ (Полная очистка легаси без обратной совместимости)
-| Компонент / Файл | Причина удаления |
-|---|---|
-| `BookController`, `ChapterController`, `AnnotationController` | Монолитный CRUD для книг/глав. Нарушает требование «не сохранять тексты книг в БД». |
-| `Book`, `Chapter`, `Annotation` (`model/*`) | JPA-сущности для персистентного хранения авторского текста. |
-| `BookRepository`, `ChapterRepository`, `AnnotationRepository` | Реляционный доступ к удаляемым сущностям. |
-| `BookService`, `ChapterService`, `AnnotationService` | Устаревшая CRUD бизнес-логика. |
-| `DataInitializerService` | Первичное наполнение базы демонстрационными книгами. |
-| `ChaosController`, `ChaosService`, `ChaosException`, `ChaosServiceTest` | Учебный симулятор сбоев для лабораторных работ SRE. Опасен в production. |
-| `V1__initial_schema.sql` | Заменяется на чистую миграцию Liquibase `V1__create_ai_cache.sql`. |
+Аннотации внедрения и JSON-обработка в application допустимы в текущем MVP; чистота domain обязательна. Для наблюдаемости применяется порт технических событий без интерфейса на каждый класс. Массовый рефакторинг несвязанных компонентов не требуется.
 
-### 2.3. Что ДОБАВЛЯЕМ (Компоненты AI-Proxy)
-| Компонент | Назначение |
-|---|---|
-| `TranslateController` (`POST /api/v1/translate`) | Проксирование и кэширование запросов машинного перевода. |
-| `ExplainController` (`POST /api/v1/explain`) | AI-разбор контекста книги через LLM с защитой от спойлеров. |
-| `ContextTruncationService` (`jtokkit`) | Алгоритм ступенчатого усечения контекста по BPE-токенам (O200K_BASE / CL100K_BASE). |
-| `OpenAiLlmAdapter` | Адаптер к OpenAI API (`gpt-4o-mini`, `response_format: {"type": "json_object"}`) с поддержкой кастомного `base-url` (для vLLM/Ollama/прокси). |
-| `DeepLTranslationAdapter` | Адаптер к DeepL API с автоопределением Free (`api-free.deepl.com`) и Pro (`api.deepl.com`) по суффиксу `:fx`. |
-| `MockLlmAdapter` / `MockTranslationAdapter` | Оффлайн-заглушки для локального запуска и CI/CD без платных API-ключей. |
-| `PostgresCacheAdapter` | L2-кэш на базе UNLOGGED таблицы в PostgreSQL с автоочисткой просроченных записей. |
-| `CaffeineCacheAdapter` | L1 быстрый in-memory кэш (до 10 000 записей, TTL 1 час). |
-| Resilience4j Circuit Breakers | Защита от зависаний и каскадных сбоев внешних провайдеров. |
+Во время исполнения controller вызывает use case, а use case через порт вызывает адаптер. Это не означает зависимости port.in от application или application от адаптера. L1 может делегировать L2 внутри исходящих адаптеров.
 
----
+## Контракты, данные и приватность
 
-## 3. Целевая структура пакетов (Hexagonal Architecture)
+**ARCH-03.** [Публичная OpenAPI](02_openapi.yaml) 1.0.0 остаётся FROZEN: маршруты, DTO, enum и ошибки сохраняются. [Контракт Python](04_python_ai_contract.yaml) остаётся DRAFT до согласования обеими сторонами. Реальный маршрут пока не предоставлен; stub не доказывает совместимость развёрнутого Python.
 
-```
-com.teamfourpixels.deepreaderbackend/
-├── DeepReaderBackendApplication.java
-│
-├── domain/                                  # Чистая бизнес-логика
-│   ├── model/
-│   │   ├── ExplainRequestDomain.java
-│   │   ├── ExplainResponseDomain.java
-│   │   ├── TranslationRequestDomain.java
-│   │   ├── TranslationResponseDomain.java
-│   │   ├── PhenomenonType.java              # IDIOM, METAPHOR, SLANG, IRONY, etc.
-│   │   └── StylisticColoring.java           # NEUTRAL, INFORMAL, LITERARY, etc.
-│   ├── service/
-│   │   ├── ContextTruncationService.java    # Обрезка контекста по токенам (jtokkit)
-│   │   ├── CacheKeyGenerator.java           # Формула SHA-256 кэш-ключей
-│   │   └── ResponseValidator.java           # Валидация ответов LLM (не пустой, валидный JSON)
-│   └── exception/
-│       ├── TextTooLongException.java
-│       ├── EmptyAiResponseException.java
-│       ├── ExternalProviderException.java
-│       └── ProviderTimeoutException.java
-│
-├── port/                                    # Контракты взаимодействия
-│   ├── in/                                  # Входящие юзкейсы
-│   │   ├── ExplainUseCase.java
-│   │   └── TranslateUseCase.java
-│   └── out/                                 # Исходящие порты
-│       ├── LlmPort.java                     # Порт к провайдеру LLM
-│       ├── TranslationPort.java             # Порт к сервису перевода
-│       └── CachePort.java                   # Порт к хранилищу кэша (get/put)
-│
-├── adapter/
-│   ├── in/
-│   │   └── web/                             # REST контроллеры и DTO
-│   │       ├── ExplainController.java       # POST /api/v1/explain
-│   │       ├── TranslateController.java     # POST /api/v1/translate
-│   │       ├── SystemController.java        # GET /api/v1/health
-│   │       ├── GlobalExceptionHandler.java  # Стандартизированный JSON ошибок
-│   │       └── dto/                         # DTO по OpenAPI 3.0.3 контракту
-│   │
-│   └── out/
-│       ├── llm/                             # Адаптеры LLM провайдеров
-│       │   ├── OpenAiLlmAdapter.java        # gpt-4o-mini + configurable base-url
-│       │   ├── MockLlmAdapter.java          # Для оффлайн тестов и dev-профиля
-│       │   └── PromptTemplates.java         # Замороженный системный промпт v1.0
-│       │
-│       ├── translate/                       # Адаптеры переводчиков
-│       │   ├── DeepLTranslationAdapter.java # DeepL (Free/Pro автодетект)
-│       │   └── MockTranslationAdapter.java  # Для тестов
-│       │
-│       └── cache/                           # Адаптеры кэша
-│           ├── PostgresCacheAdapter.java    # L2 кэш на UNLOGGED таблице PostgreSQL
-│           ├── CaffeineCacheAdapter.java    # L1 in-memory кэш
-│           ├── CacheCleanupScheduler.java   # @Scheduled фоновое удаление просрочки
-│           └── entity/
-│               └── CacheEntry.java
-│
-├── infrastructure/                          # Инфраструктурные бины и конфиг
-│   ├── config/
-│   │   ├── WebClientConfig.java             # Пул соединений и таймауты
-│   │   ├── ResilienceConfig.java            # CircuitBreaker, Retry, TimeLimiter
-│   │   └── AiProperties.java                # Привязка переменных .env
-│   ├── metrics/
-│   │   └── DeepReaderMetrics.java           # SRE метрики: латентность, токены, кэш-хиты
-│   └── logging/
-│       └── TraceIdFilter.java               # Проброс X-Trace-Id / MDC
-```
+**ARCH-04.** Java Backend не хранит EPUB, главы, полный контекст, позиции чтения и профили читателей как самостоятельные сущности. Допустим временный кэш результатов по SHA-256 с TTL. Результаты explain и translate могут содержать цитаты; отсутствие любого исходного текста в кэше не гарантируется. Caffeine — локальный L1, PostgreSQL UNLOGGED — общий L2. Схема и очистка — в [документе БД](../database/DATABASE_SCHEMA.md), канонические ключи и TTL — в [AI-спецификации](03_ai_logic.md#кэширование).
 
----
+**ARCH-05.** API-ключи, авторизация и внутренние адреса остаются в серверной инфраструктуре; Android не получает провайдерские секреты. Штатные логи содержат безопасные технические события: статус, класс ошибки, длительность и корреляцию. Тела запросов/ответов, текст книг, промпты и секреты не логируются и не включаются в публичные ошибки. MDC очищается после запроса. Теги метрик имеют ограниченную кардинальность: настроенная версия Python сохраняется при успехе и ошибке; произвольный HTTP model не становится тегом, фактическая модель при отсутствии ответа не выдумывается.
 
-## 4. Схема работы двухуровневого кэша (Caffeine + PostgreSQL UNLOGGED)
+## Отказоустойчивость
 
-### 4.1. Архитектура кэша
-1. **L1 (In-Memory Caffeine):**
-   - Размер: до 10 000 записей.
-   - Срок хранения (TTL): **1 час** (быстрый доступ при листании одной страницы).
-2. **L2 (PostgreSQL UNLOGGED таблица `ai_cache_entries`):**
-   - Таблица создается со свойством `UNLOGGED` (отключает запись в WAL, обеспечивая скорость записи на уровне Redis без накладных расходов на журналирование транзакций).
-   - Срок жизни (TTL):
-     - Объяснения (`explain`): **30 суток**.
-     - Переводы (`translate`): **90 суток**.
-   - **Защита от протухания при чтении:** запрос на чтение всегда содержит предикат `WHERE hash_key = ? AND expires_at > NOW()`.
-   - **Фоновая очистка:** `@Scheduled(cron = "0 0 * * * *")` выполняет `DELETE FROM ai_cache_entries WHERE expires_at < NOW()`.
+**ARCH-06.** Дедлайн начинается перед отправкой провайдеру и включает подключение, отправку, заголовки и полное тело. Connect timeout входит в общий бюджет. Отдельного idle/read timeout нет. Положительные значения могут сокращаться до 1ms для тестов/развёртывания, но не превышают согласованные максимумы.
 
-### 4.2. Схема таблицы кэша (Liquibase `V1__create_ai_cache.sql`)
-```sql
-CREATE UNLOGGED TABLE ai_cache_entries (
-    hash_key      VARCHAR(64)              NOT NULL,
-    cache_type    VARCHAR(16)              NOT NULL, -- 'EXPLAIN' | 'TRANSLATE'
-    response_data TEXT                     NOT NULL,
-    created_at    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
-    expires_at    TIMESTAMP WITH TIME ZONE NOT NULL,
-    CONSTRAINT pk_ai_cache PRIMARY KEY (hash_key)
-);
+| Провайдер | Операция | Общий дедлайн | Connect timeout | Read timeout | Retry | Circuit Breaker | Учитываемые ошибки | Исключаемые ошибки | Публичный HTTP |
+|---|---|---|---|---|---|---|---|---|---|
+| Python | explain / generate | default/max 12s | default/max 2s, фактически min(connect, deadline) | Остаток общего бюджета, включая body | Нет, одна попытка | Окно 10, min 5, порог 50%, OPEN 15s, HALF_OPEN 3 | Сеть, timeout, HTTP 429 и 5xx; HTTP 504 — timeout | Невалидный транспорт/бизнес-результат, входная валидация, постоянные 4xx кроме 429 | Timeout 504 EXTERNAL_PROVIDER_TIMEOUT; сбой/4xx/открытый CB — 502 LLM_PROVIDER_ERROR; невалидный результат — 422 EMPTY_AI_RESPONSE |
+| DeepL | translate | default/max 3s | min(2s, deadline) | Остаток общего бюджета, включая body | Нет, одна попытка | Окно 10, min 5, порог 50%, OPEN 10s, HALF_OPEN 3 | Сеть, timeout, HTTP 429 и 5xx, невалидный ответ; HTTP 504 — timeout | Входная валидация и постоянные 4xx кроме 429 | Timeout 504 EXTERNAL_PROVIDER_TIMEOUT; сбой/невалидный ответ/открытый CB — 502 TRANSLATION_FAILED; входная валидация — 400 INVALID_INPUT |
 
-CREATE INDEX idx_ai_cache_expires_at ON ai_cache_entries (expires_at);
-```
+Конфигурация Python: app.ai.python.deadline / AI_PYTHON_DEADLINE и app.ai.python.connect-timeout / AI_PYTHON_CONNECT_TIMEOUT. DeepL: app.ai.deepl.deadline / DEEPL_DEADLINE. Неиспользуемые read/Retry-настройки удаляются.
 
----
+Предел 12s описывает текущую реализацию Java. После замеров реального inference его нужно согласовать с командами Python и Android, учитывая клиентское ожидание ответа 15s в ранее предоставленной версии Android. Изменение дедлайна оформляется через спецификацию.
 
-## 5. Внешние провайдеры и отказоустойчивость
+Постоянные 4xx исключаются из CB, но остаются ошибками провайдера в технических метриках. Открытый CB не запускает HTTP и не добавляет завершённый обмен в собственную статистику. CB оборачивает одну классифицированную попытку. Таймеры отмечают один исход на вызов адаптера после проверки ответа. Для Python этот исход относится к транспортному конверту, а отклонение бизнес-результата учитывается отдельно в счётчике ошибок explain. Для DeepL успех фиксируется только после проверки текста перевода.
 
-### 5.1. LLM Провайдер: OpenAI (`gpt-4o-mini`)
-- **JSON Mode:** Передача параметра `response_format: { "type": "json_object" }` гарантирует синтаксическую валидность возвращаемого JSON.
-- **Configurable Base URL:** Параметр `OPENAI_BASE_URL` (по умолчанию `https://api.openai.com/v1`) позволяет перенаправлять трафик на локальный `vLLM`, `Ollama` или корпоративный API-шлюз без изменения кода.
-- **Таймаут:** 12 секунд. При превышении таймаута запрос прерывается и возвращается `504 Gateway Timeout`.
+Транспорт использует переиспользуемый JDK HttpClient, sendAsync с ограничением тела и единый дедлайн. По timeout отменяется исходящий future; не создаётся пул на каждый запрос или неограниченная очередь бизнес-задач. Async callbacks не выполняют бизнес-сценарий и не пишут кэш. После валидации и сериализации результата Java проверяет оставшийся бюджет перед записью в кэш. Результат, отклонённый по дедлайну до этой проверки, не кэшируется. Запись в кэш выполняется после принятия результата и не входит в дедлайн провайдера: если срок наступит во время записи, ранее принятый результат может быть сохранён и возвращён успешно. Java отмена не гарантирует остановку Python inference. Планировщик ОС может задержать выдачу 504, но не продлевает бюджет принятия результата.
 
-### 5.2. Сервис перевода: DeepL API
-- **Автоопределение хоста:**
-  - Если ключ заканчивается на `:fx` -> `https://api-free.deepl.com/v2/translate`.
-  - Иначе -> `https://api.deepl.com/v2/translate`.
-- **Таймаут:** 3 секунды.
+## Инварианты и приёмка
 
-### 5.3. Mock-адаптеры
-- Активируются через конфигурацию (`AI_LLM_PROVIDER=mock`, `AI_TRANSLATOR_PROVIDER=mock`).
-- Позволяют поднимать и тестировать сервис локально и в CI/CD без реальных ключей и расхода баланса.
+**ARCH-07.** Без согласования неизменяемы: сохранение selected_text/current_sentence, запрет кэширования невалидного результата, изоляция провайдеров/версий, ограничение L1 абсолютным сроком L2, отсутствие записи результата, отклонённого по timeout до принятия, приватность и направления зависимостей. ID ARCH-01–ARCH-07 и AI-01–AI-12 сохраняются при уточнениях.
 
----
+Рефакторинг без смены поведения допустим с сохранением требований и проверок. Изменения публичного контракта, ответственности сервисов/слоёв, хранилища, дедлайнов, повторов, ключей и бизнес-схемы требуют предварительного согласования и изменения спецификаций. Python API согласуют обе стороны, публичный API — владелец.
 
-## 6. SRE Метрики и Алертинг
-
-### 6.1. Метрики (Micrometer)
-1. `ai.requests.total{endpoint="explain|translate", status="200|4xx|5xx"}`
-2. `ai.cache.requests.total{endpoint="explain|translate", level="L1|L2", result="hit|miss"}`
-3. `ai.provider.latency.seconds{provider="openai|deepl", status="ok|error"}`
-4. `ai.tokens.consumed.total{model="gpt-4o-mini", type="prompt|completion"}`
-5. `ai.errors.total{error_code="TEXT_TOO_LONG|EMPTY_AI_RESPONSE|EXTERNAL_PROVIDER_TIMEOUT"}`
-
-### 6.2. Алерты vmalert (`k8s/14-alerting-rules.yaml`)
-- `AiLlmHighLatency`: p95 латентность вызова LLM > 8 с в течение 2 минут (Warning).
-- `AiHighEmptyResponseRate`: доля ошибок `EMPTY_AI_RESPONSE` > 2% за 5 минут (Critical).
-- `AiExternalProvider5xx`: доля ошибок внешних провайдеров > 5% за 1 минуту (Critical).
+Приёмка требует трассировки требований на unit/MVC/HTTP stub тесты, проверок ошибок, приватности, отмены, отсутствия записи отклонённого по дедлайну результата и детерминированного TTL; Java 25, чистой сборки, просмотра отчётов и независимого ревью. PostgreSQL подтверждается реальным Testcontainers-прогоном с Docker; пропуск не означает успех. Проверки и ограничения фиксируются честно. [ADR](../adr/001-java-python-responsibility.md) · [Системный дизайн](../architecture/SYSTEM_DESIGN.md).
